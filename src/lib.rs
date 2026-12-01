@@ -1,8 +1,9 @@
 //! 与 tree-sitter 语法兼容的纯 Rust 解析运行时（不含增量解析）。
 //!
 //! 语法表由 `ts-convert` 从各语法的 `parser.c` 转换，内嵌在 `tables/`；来源和许可见 `THIRD-PARTY.md`。
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
+pub(crate) mod accel;
 pub mod api;
 #[cfg(feature = "tools")]
 pub mod cdata;
@@ -12,6 +13,7 @@ pub mod convert;
 #[cfg(feature = "tools")]
 pub mod corpus;
 pub mod extract;
+pub(crate) mod hw;
 pub mod langs;
 #[cfg(feature = "tools")]
 pub mod lexconv;

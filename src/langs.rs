@@ -170,6 +170,23 @@ impl Lang {
     pub(crate) fn is_c_family(self) -> bool {
         matches!(self, Lang::C | Lang::Cpp)
     }
+
+    /// 本语言是否定义了大纲提取规则（9 种标记/配置语言无符号规则，可直接跳过解析返回 `None`）。
+    #[inline]
+    pub(crate) fn has_outline_rules(self) -> bool {
+        !matches!(
+            self,
+            Lang::Css
+                | Lang::Html
+                | Lang::Nix
+                | Lang::Dockerfile
+                | Lang::Svelte
+                | Lang::Make
+                | Lang::Scheme
+                | Lang::Hcl
+                | Lang::Vue
+        )
+    }
 }
 
 use crate::extract::SymbolKind;

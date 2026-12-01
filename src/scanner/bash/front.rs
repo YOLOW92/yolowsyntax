@@ -105,7 +105,11 @@ impl Bash {
         }
         if v[HEREDOC_START] && !rec && !self.heredocs.is_empty() {
             let last = self.heredocs.len() - 1;
-            return Nx::Ret(heredoc_start(&mut self.heredocs[last], lx));
+            return Nx::Ret(heredoc_start(
+                &mut self.heredocs[last],
+                lx,
+                &mut self.mutated,
+            ));
         }
         if v[TEST_OPERATOR] && !v[EXPANSION_WORD] {
             while ws(lx.lookahead()) && lx.lookahead() != '\n' {

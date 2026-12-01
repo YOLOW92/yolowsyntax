@@ -1,9 +1,9 @@
 [package]
 name = "yolowsyntax"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Pure-Rust tree-sitter grammar runtime and code outline extractor (symbols, imports, sections) for 41 languages."
+description = "Pure-Rust, hardware-accelerated tree-sitter grammar runtime and code outline extractor for 41 languages."
 license = "MIT"
 repository = "https://github.com/YOLOW92/yolowsyntax"
 readme = "README.md"
@@ -14,10 +14,11 @@ include = [
     "tables/*.pslg.z",
     "tests/**",
     "examples/**",
-    "THIRD-PARTY.md",
-    "LICENSE",
-    "README.md",
-    "Cargo.toml",
+    "/THIRD-PARTY.md",
+    "/LICENSE",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/Cargo.toml",
 ]
 
 [features]
@@ -25,7 +26,7 @@ include = [
 tools = []
 
 [dependencies]
-yolowzstd = "0.1.2"
+yolowzstd = "0.3.1"
 
 [[bin]]
 name = "ts-convert"

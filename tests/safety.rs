@@ -398,3 +398,178 @@ fn triggers_stack_and_arena_compaction_cleanly() {
         src
     );
 }
+
+#[test]
+fn cold_ext_overflow_over_254_distinct_scanner_states() {
+    // 构造 270 个各不相同的嵌套 HTML 自定义标签，迫使外部扫描器状态表超过 254（触发 EXT_COLD_U8 -> ColdNode::ext）
+    let html = Lang::Html.table().unwrap();
+    let mut src = String::with_capacity(8192);
+    for i in 0..270 {
+        src.push_str(&format!("<x{i}>"));
+    }
+    src.push_str("payload");
+    for i in (0..270).rev() {
+        src.push_str(&format!("</x{i}>"));
+    }
+    let tree = parse(html, src.as_bytes(), Limits::default());
+    assert!(!tree.truncated);
+    assert!(!tree.has_error(), "unexpected error in deeply nested html");
+    assert!(
+        tree.arena.ext.len() > 254,
+        "expected > 254 distinct external scanner states, got {}",
+        tree.arena.ext.len()
+    );
+    let sexp = tree.to_sexp(html);
+    assert!(sexp.starts_with("(document"));
+}
+
+#[test]
+fn direct_arena_outline_handles_empty_errors_utf8_and_crlf() {
+    let samples = [
+        "",
+        "   \r\n\t\r\n",
+        "// 中文注释 🚀\r\nfn f() {\r\n    let s = \"你好世界\";\r\n}\r\n",
+        "{{{ broken ((( syntax ???",
+    ];
+    for tag in ALL_TAGS {
+        for &src in &samples {
+            if let Some(out) = outline(tag, src) {
+                let mut prev = 0usize;
+                let mut rebuilt = String::with_capacity(src.len());
+                for sec in &out.sections {
+                    assert_eq!(sec.start, prev, "{tag} gap/overlap in sections");
+                    assert!(src.is_char_boundary(sec.start));
+                    assert!(src.is_char_boundary(sec.end));
+                    rebuilt.push_str(&src[sec.start..sec.end]);
+                    prev = sec.end;
+                }
+                assert_eq!(prev, src.len(), "{tag} sections did not cover full input");
+                assert_eq!(rebuilt, src);
+            }
+        }
+    }
+}
+
+/// Linux MMU `PROT_NONE` 护卫页端到端解析测试：
+/// 将多种语言真实片段与 0..=257 长度前缀严格贴紧 `PROT_NONE` 不可访问页边缘执行完整 `parse()` 与 `outline()`，
+/// 证明 SIMD 词法扫描、外部扫描器与行号索引均严格零越界读。
+#[cfg(target_os = "linux")]
+#[test]
+fn guard_page_full_parser_zero_overread() {
+    const PAGE: usize = 4096;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const PROT_NONE: i32 = 0;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut u8,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: isize,
+        ) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut u8, length: usize) -> i32;
+    }
+
+    // SAFETY: 映射 2 页，将第 2 页设为 PROT_NONE 护卫页，测试结束释放。
+    let base = unsafe {
+        mmap(
+            core::ptr::null_mut(),
+            PAGE * 2,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(base, usize::MAX as *mut u8);
+    // SAFETY: 第 2 页起址合法。
+    assert_eq!(unsafe { mprotect(base.add(PAGE), PAGE, PROT_NONE) }, 0);
+
+    let cases: [(&str, &str); 10] = [
+        (
+            "c",
+            "/* comment */ int add(int a, int b) { return a + b; }\n",
+        ),
+        (
+            "go",
+            "package main\nfunc add(a, b int) int { return a + b }\n",
+        ),
+        ("java", "class A { int f(int x) { return x * 2; } }\n"),
+        (
+            "python",
+            "def f(x):\n    if x > 0:\n        return x\n    return 0\n",
+        ),
+        (
+            "javascript",
+            "export function sum(xs) { return xs.reduce((a, b) => a + b, 0); }\n",
+        ),
+        (
+            "typescript",
+            "interface Box<T> { value: T }\nconst b: Box<number> = { value: 42 };\n",
+        ),
+        (
+            "rust",
+            "pub fn f(x: i32) -> i32 { let s = r#\"raw\nline\"#; x + s.len() as i32 }\n",
+        ),
+        (
+            "bash",
+            "#!/bin/bash\nfoo() { cat <<'EOF'\nhello world\nEOF\n}\n",
+        ),
+        ("html", "<!doctype html><div class=\"a\"><p>hello</p></div>"),
+        (
+            "svelte",
+            "<script>let n = 1;</script>{#if n > 0}<p>{n}</p>{/if}",
+        ),
+    ];
+
+    for (tag, text) in cases {
+        let lang = Lang::from_tag(tag).unwrap().table().unwrap();
+        let bytes = text.as_bytes();
+        // SAFETY: `bytes.len() < PAGE`，将数据末尾严格对齐到 `base + PAGE` 护卫页前 1 字节。
+        let guarded = unsafe {
+            let ptr = base.add(PAGE - bytes.len());
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            core::slice::from_raw_parts(ptr, bytes.len())
+        };
+        let t1 = parse(lang, guarded, Limits::default());
+        let t2 = parse(lang, bytes, Limits::default());
+        assert_eq!(t1.to_sexp(lang), t2.to_sexp(lang), "{tag} guard mismatch");
+        if let Ok(gs) = core::str::from_utf8(guarded) {
+            assert_eq!(
+                format!("{:?}", outline(tag, gs)),
+                format!("{:?}", outline(tag, text)),
+                "{tag} outline guard mismatch"
+            );
+        }
+    }
+
+    // 针对 0..=257 所有长度边界（覆盖 1/15/16/17/31/32/33/64/128/256 向量尾部）测试 C 与 Python 解析
+    let c = Lang::C.table().unwrap();
+    let py = Lang::Python.table().unwrap();
+    let long_c = "int alpha_beta_gamma_0123456789 = 1 + 2 + 3;\n".repeat(8);
+    let long_py = "def foo_bar_baz(x, y):\n    return x + y\n".repeat(8);
+    for len in 0..=257usize {
+        for (lang, src) in [(c, long_c.as_bytes()), (py, long_py.as_bytes())] {
+            let sub = &src[..len];
+            // SAFETY: `len <= 257 < PAGE`。
+            let guarded = unsafe {
+                let ptr = base.add(PAGE - len);
+                core::ptr::copy_nonoverlapping(sub.as_ptr(), ptr, len);
+                core::slice::from_raw_parts(ptr, len)
+            };
+            let t = parse(lang, guarded, Limits::default());
+            assert!(!t.truncated);
+        }
+    }
+
+    // SAFETY: 释放映射页。
+    unsafe {
+        munmap(base, PAGE * 2);
+    }
+}

@@ -78,7 +78,7 @@ impl Parser<'_> {
     }
 
     fn better_version_exists(&mut self, version: usize, in_error: bool, cost: u32) -> bool {
-        if self.finished != NONE && self.a.n(self.finished).cost() <= cost {
+        if self.finished != NONE && self.a.cost(self.finished) <= cost {
             return true;
         }
         let pos = self.st.position(version);
@@ -317,8 +317,8 @@ impl Parser<'_> {
         let mut lookahead = lookahead;
         let acts = lang.actions_for(1, la_sym);
         if let Some(Action::Shift { extra: true, .. }) = acts.last() {
-            let mut c = self.a.n(lookahead).clone();
-            c.flags |= F_EXTRA;
+            let mut c = *self.a.n(lookahead);
+            c.set_flag(F_EXTRA);
             self.a.nodes.push(c);
             lookahead = (self.a.nodes.len() - 1) as u32;
         }

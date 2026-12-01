@@ -1,11 +1,65 @@
-//! GLR 解析主循环（对应官方 `parser.c` 的 lex / shift / reduce / accept / advance）。
+//! GLR 解析主循环（对应官方 `parser.c`）+ Elkhound 单版本确定性 LR(1) 紧致快路径。
 
 use crate::Limits;
+use crate::accel::{
+    FA_ACCEPT, FA_EMPTY, FA_MULTI, FA_RECOVER, FA_REDUCE, FA_SHIFT, KwLookup, fa_multi_len,
+    fa_multi_start, fa_reduce_count, fa_reduce_dprec, fa_reduce_prod, fa_reduce_symbol,
+    fa_shift_extra, fa_shift_rep, fa_shift_state, fa_tag,
+};
+use crate::compact::{MIN_TRIGGER, ST_MIN_TRIGGER};
 use crate::lexer::Lexer;
-use crate::scanner::{ScanLexer, Scanner};
-use crate::stack::{ERROR_STATE, Stack};
-use crate::table::{Action, Language, SYM_ERROR};
-use crate::tree::{Arena, F_EXTRA, F_KEYWORD, Len, NONE};
+use crate::scanner::{AnyScanner, ScanLexer};
+use crate::stack::{ERROR_STATE, Stack, Status};
+use crate::table::{Action, Language, LexTable, SYM_ERROR};
+use crate::tree::{Arena, F_EXTRA, F_KEYWORD, F_NAMED, F_VISIBLE, Len, NONE};
+
+/// # Safety
+/// 当 `USE_AVX2 == true` 时，调用方必须在已验证当前 CPU 支持 AVX2 的上下文中执行。
+#[inline(always)]
+unsafe fn lex_run<const USE_AVX2: bool>(lexer: &mut Lexer<'_>, t: &LexTable, mode: u16) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if USE_AVX2 {
+        // SAFETY: 由调用方契约保证 CPU 支持 AVX2。
+        return unsafe { lexer.run_avx2(t, mode) };
+    }
+    lexer.run(t, mode)
+}
+
+/// # Safety
+/// 同 [`lex_run`]。
+#[inline(always)]
+unsafe fn lang_fast_action<const USE_AVX2: bool>(lang: &Language, state: u16, sym: u16) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if USE_AVX2 {
+        // SAFETY: 由调用方契约保证 CPU 支持 AVX2。
+        return unsafe { lang.fast_action_avx2(state, sym) };
+    }
+    lang.fast_action(state, sym)
+}
+
+/// # Safety
+/// 同 [`lex_run`]。
+#[inline(always)]
+unsafe fn lang_next_state<const USE_AVX2: bool>(lang: &Language, state: u16, sym: u16) -> u16 {
+    #[cfg(target_arch = "x86_64")]
+    if USE_AVX2 {
+        // SAFETY: 由调用方契约保证 CPU 支持 AVX2。
+        return unsafe { lang.next_state_avx2(state, sym) };
+    }
+    lang.next_state(state, sym)
+}
+
+/// # Safety
+/// 同 [`lex_run`]。
+#[inline(always)]
+unsafe fn lang_has_actions<const USE_AVX2: bool>(lang: &Language, state: u16, sym: u16) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if USE_AVX2 {
+        // SAFETY: 由调用方契约保证 CPU 支持 AVX2。
+        return unsafe { lang.has_actions_avx2(state, sym) };
+    }
+    lang.has_actions(state, sym)
+}
 
 pub const MAX_VERSION_COUNT: usize = 6;
 pub const MAX_VERSION_COUNT_OVERFLOW: usize = 4;
@@ -26,7 +80,8 @@ pub struct Parser<'a> {
     pub aborted: bool,
     pub live_after: usize,
     pub live_st_after: usize,
-    pub scanner: Option<Box<dyn Scanner>>,
+    scanner: Option<Box<AnyScanner>>,
+    scanner_synced_ext: u32,
     ext_buf: Vec<u8>,
     scratch_trees: Vec<u32>,
 }
@@ -41,7 +96,7 @@ pub struct ReduceAction {
 impl<'a> Parser<'a> {
     pub fn try_new(lang: &'a Language, input: &'a [u8], limits: Limits) -> Option<Self> {
         let scanner = if lang.external_token_count > 0 {
-            Some(crate::scanner::create(&lang.name)?)
+            Some(crate::scanner::create_any(&lang.name)?)
         } else {
             None
         };
@@ -50,7 +105,7 @@ impl<'a> Parser<'a> {
 
     pub fn new(lang: &'a Language, input: &'a [u8], limits: Limits) -> Self {
         let scanner = if lang.external_token_count > 0 {
-            crate::scanner::create(&lang.name)
+            crate::scanner::create_any(&lang.name)
         } else {
             None
         };
@@ -62,7 +117,7 @@ impl<'a> Parser<'a> {
         lang: &'a Language,
         input: &'a [u8],
         limits: Limits,
-        scanner: Option<Box<dyn Scanner>>,
+        scanner: Option<Box<AnyScanner>>,
         no_scanner: bool,
     ) -> Self {
         let pre_abort = no_scanner
@@ -106,6 +161,7 @@ impl<'a> Parser<'a> {
             live_after: 0,
             live_st_after: 0,
             scanner,
+            scanner_synced_ext: NONE,
             ext_buf: Vec::new(),
             scratch_trees: Vec::with_capacity(32),
         }
@@ -129,6 +185,7 @@ impl<'a> Parser<'a> {
     }
 
     /// 超出任何一项资源上限就标记中止。
+    #[inline(always)]
     pub fn over_budget(&mut self) -> bool {
         if self.lexer.timed_out
             || self.steps > self.step_limit
@@ -138,20 +195,26 @@ impl<'a> Parser<'a> {
             || self.a.ext_total > (64 << 20)
         {
             self.aborted = true;
+            return true;
         }
         self.clock_ticks = self.clock_ticks.wrapping_add(1);
-        if self.clock_ticks == 0
-            && let Some(dl) = self.deadline
-            && std::time::Instant::now() >= dl
-        {
-            self.lexer.timed_out = true;
-            self.aborted = true;
+        if self.clock_ticks == 0 && self.deadline.is_some() {
+            return self.check_timeout_now();
         }
         self.aborted
     }
 
     /// 官方 `ts_parser__lex`。返回 NONE 表示非终结符 extra 之后不需要前瞻。
+    #[inline]
     fn lex(&mut self, version: usize, parse_state: u16) -> u32 {
+        // SAFETY: `USE_AVX2 == false` 无硬件前置要求。
+        unsafe { self.lex_impl::<false>(version, parse_state) }
+    }
+
+    /// # Safety
+    /// 当 `USE_AVX2 == true` 时，调用方必须已确认当前 CPU 支持 AVX2。
+    #[inline(always)]
+    unsafe fn lex_impl<const USE_AVX2: bool>(&mut self, version: usize, parse_state: u16) -> u32 {
         let lang = self.lang;
         let mut mode = lang.lex_modes[parse_state as usize];
         if mode == 0xFFFF {
@@ -161,7 +224,7 @@ impl<'a> Parser<'a> {
         let mut error_mode = parse_state == ERROR_STATE;
         let mut ext = lang.ext_state(parse_state);
         let last_ext = self.st.heads[version].ext;
-        let (mut found_external, mut ext_idx) = (false, 0usize);
+        let (mut found_external, mut ext_idx, mut ext_changed) = (false, 0usize, false);
         let mut skipped_error = false;
         let (mut first_char, mut err_start, mut err_end) = (0u32, Len::default(), Len::default());
         self.lexer.reset(start);
@@ -170,8 +233,12 @@ impl<'a> Parser<'a> {
             if ext != 0
                 && let Some(sc) = self.scanner.as_mut()
             {
+                let stateless = sc.is_stateless();
                 self.lexer.start();
-                sc.deserialize(self.a.ext_bytes(last_ext));
+                if !stateless && self.scanner_synced_ext != last_ext {
+                    sc.deserialize(self.a.ext_bytes(last_ext));
+                    self.scanner_synced_ext = last_ext;
+                }
                 let mut sl = ScanLexer::new(&mut self.lexer);
                 let mut found = sc.scan(&mut sl, lang.ext_valid_row(ext));
                 let res = sl.result as usize;
@@ -181,12 +248,19 @@ impl<'a> Parser<'a> {
                     return NONE;
                 }
                 if found && res < lang.ext_symbol_map.len() {
-                    self.ext_buf.clear();
-                    sc.serialize(&mut self.ext_buf);
-                    let changed = self.ext_buf.as_slice() != self.a.ext_bytes(last_ext);
+                    let changed = if stateless {
+                        false
+                    } else {
+                        self.ext_buf.clear();
+                        sc.serialize(&mut self.ext_buf);
+                        self.ext_buf.as_slice() != self.a.ext_bytes(last_ext)
+                    };
                     let end = self.lexer.token_end.unwrap_or(self.lexer.pos);
                     if end.bytes <= cur.bytes && !changed {
-                        let next = lang.next_state(parse_state, lang.ext_symbol_map[res]);
+                        // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                        let next = unsafe {
+                            lang_next_state::<USE_AVX2>(lang, parse_state, lang.ext_symbol_map[res])
+                        };
                         if error_mode
                             || !self.st.has_advanced_since_error(&self.a, version)
                             || next == parse_state
@@ -194,8 +268,20 @@ impl<'a> Parser<'a> {
                             found = false;
                         }
                     }
+                    if found {
+                        ext_changed = changed;
+                        if !stateless && changed {
+                            // 状态已变，待下方的 intern_ext 登记后更新 `scanner_synced_ext`
+                            self.scanner_synced_ext = NONE;
+                        }
+                    } else if !stateless && changed {
+                        self.scanner_synced_ext = NONE;
+                    }
                 } else {
                     found = false;
+                    if !stateless && !sc.clean_on_false() {
+                        self.scanner_synced_ext = NONE;
+                    }
                 }
                 if found {
                     found_external = true;
@@ -205,7 +291,8 @@ impl<'a> Parser<'a> {
                 self.lexer.reset(cur);
             }
             self.lexer.start();
-            let found = self.lexer.run(&lang.lex, mode);
+            // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+            let found = unsafe { lex_run::<USE_AVX2>(&mut self.lexer, &lang.lex, mode) };
             self.lexer.finish();
             if self.lexer.timed_out {
                 self.aborted = true;
@@ -257,43 +344,73 @@ impl<'a> Parser<'a> {
         if found_external {
             symbol = lang.ext_symbol_map[ext_idx];
         } else if symbol == lang.keyword_capture_token && symbol != 0 {
-            let end_byte = te.bytes;
-            self.lexer.reset(ts);
-            self.lexer.start();
-            is_keyword = self.lexer.run(&lang.keyword_lex, 0);
-            self.lexer.finish();
-            if self.lexer.timed_out {
-                self.aborted = true;
-                return NONE;
-            }
-            let kend = self.lexer.token_end.unwrap_or(self.lexer.pos);
-            if is_keyword
-                && kend.bytes == end_byte
-                && (lang.has_actions(parse_state, self.lexer.result)
-                    || lang.is_reserved(parse_state, self.lexer.result))
-            {
-                symbol = self.lexer.result;
+            let s_byte = ts.bytes as usize;
+            let e_byte = te.bytes as usize;
+            let word = &self.lexer.input[s_byte..e_byte];
+            let next_b = self.lexer.input.get(e_byte).copied();
+            match lang.kw_table.lookup(word, next_b) {
+                KwLookup::None => {}
+                KwLookup::Match(kw_sym) => {
+                    is_keyword = true;
+                    // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                    let has_act =
+                        unsafe { lang_has_actions::<USE_AVX2>(lang, parse_state, kw_sym) };
+                    if has_act || lang.is_reserved(parse_state, kw_sym) {
+                        symbol = kw_sym;
+                    }
+                }
+                KwLookup::Fallback => {
+                    let end_byte = te.bytes;
+                    self.lexer.reset(ts);
+                    self.lexer.start();
+                    // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                    is_keyword =
+                        unsafe { lex_run::<USE_AVX2>(&mut self.lexer, &lang.keyword_lex, 0) };
+                    self.lexer.finish();
+                    if self.lexer.timed_out {
+                        self.aborted = true;
+                        return NONE;
+                    }
+                    let kend = self.lexer.token_end.unwrap_or(self.lexer.pos);
+                    if is_keyword && kend.bytes == end_byte {
+                        let ksym = self.lexer.result;
+                        // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                        let has_act =
+                            unsafe { lang_has_actions::<USE_AVX2>(lang, parse_state, ksym) };
+                        if has_act || lang.is_reserved(parse_state, ksym) {
+                            symbol = ksym;
+                        }
+                    }
+                }
             }
         }
         let leaf = self.a.new_leaf(lang, symbol, ts.sub(start), te.sub(ts));
         if is_keyword {
-            self.a.n_mut(leaf).flags |= F_KEYWORD;
+            self.a.n_mut(leaf).set_flag(F_KEYWORD);
         }
         if found_external {
-            let idx = self.a.intern_ext(&self.ext_buf);
-            self.a.n_mut(leaf).ext = idx;
+            let idx = if !ext_changed {
+                last_ext
+            } else {
+                let id = self.a.intern_ext(&self.ext_buf);
+                self.scanner_synced_ext = id;
+                id
+            };
+            self.a.set_ext(leaf, idx);
         }
         leaf
     }
 
+    #[inline(always)]
     pub fn shift(&mut self, version: usize, state: u16, lookahead: u32, extra: bool) {
         let mut t = lookahead;
-        if extra != self.a.n(t).extra() && self.a.n(t).child_count == 0 {
-            let mut c = self.a.n(t).clone();
+        let ln = *self.a.n(t);
+        if extra != ln.extra() && ln.child_count() == 0 {
+            let mut c = ln;
             if extra {
-                c.flags |= F_EXTRA
+                c.set_flag(F_EXTRA);
             } else {
-                c.flags &= !F_EXTRA
+                c.clear_flag(F_EXTRA);
             }
             self.a.nodes.push(c);
             t = (self.a.nodes.len() - 1) as u32;
@@ -323,23 +440,69 @@ impl<'a> Parser<'a> {
         if right == NONE {
             return false;
         }
-        let (l, r) = (self.a.n(left), self.a.n(right));
-        if r.cost() < l.cost() {
+        let (lc, rc) = (self.a.cost(left), self.a.cost(right));
+        if rc < lc {
             return true;
         }
-        if l.cost() < r.cost() {
+        if lc < rc {
             return false;
         }
-        if r.dprec > l.dprec {
+        let (ld, rd) = (self.a.dprec(left), self.a.dprec(right));
+        if rd > ld {
             return true;
         }
-        if l.dprec > r.dprec {
+        if ld > rd {
             return false;
         }
-        if l.cost() > 0 {
+        if lc > 0 {
             return true;
         }
         self.a.compare(left, right) > 0
+    }
+
+    /// Elkhound 单版本线性原地归约：不新建/移除 `Head`、不逆序子树、原地回收 `SNode`。
+    ///
+    /// # Safety
+    /// 当 `USE_AVX2 == true` 时，调用方必须已确认当前 CPU 支持 AVX2。
+    #[inline(always)]
+    unsafe fn reduce_linear_impl<const USE_AVX2: bool>(
+        &mut self,
+        symbol: u16,
+        count: u16,
+        dprec: i16,
+        prod: u16,
+        end_of_extra: bool,
+    ) -> bool {
+        if !self
+            .st
+            .reduce_linear_pop(&self.a, count as u32, &mut self.scratch_trees)
+        {
+            return false;
+        }
+        let lang = self.lang;
+        let total = self.scratch_trees.len();
+        let mut split = total;
+        while split > 0 && self.a.n(self.scratch_trees[split - 1]).extra() {
+            split -= 1;
+        }
+        let parent = self
+            .a
+            .new_node(lang, symbol, &self.scratch_trees[..split], prod);
+        let state = self.st.state(0);
+        // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+        let next_state = unsafe { lang_next_state::<USE_AVX2>(lang, state, symbol) };
+        if end_of_extra && next_state == state {
+            self.a.n_mut(parent).set_flag(F_EXTRA);
+        }
+        if dprec != 0 {
+            self.a.add_dprec(parent, dprec as i32);
+        }
+        self.st.push(&self.a, 0, parent, false, next_state);
+        for i in split..total {
+            let t = self.scratch_trees[i];
+            self.st.push(&self.a, 0, t, false, next_state);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -381,9 +544,11 @@ impl<'a> Parser<'a> {
             let state = self.st.state(sv);
             let next_state = lang.next_state(state, symbol);
             if end_of_extra && next_state == state {
-                self.a.n_mut(parent).flags |= F_EXTRA;
+                self.a.n_mut(parent).set_flag(F_EXTRA);
             }
-            self.a.n_mut(parent).dprec += dprec as i32;
+            if dprec != 0 {
+                self.a.add_dprec(parent, dprec as i32);
+            }
             self.st.push(&self.a, sv, parent, false, next_state);
             for i in split..total {
                 let t = self.scratch_trees[i];
@@ -428,11 +593,12 @@ impl<'a> Parser<'a> {
                 let mut next = pop[i].take().unwrap().trees;
                 let trailing2 = self.remove_trailing_extras(&mut next);
                 // 官方 select_children：用临时节点比较，再丢掉
-                let (nl, kl) = (self.a.nodes.len(), self.a.kids.len());
+                let (nl, kl, cl) = (self.a.nodes.len(), self.a.kids.len(), self.a.cold.len());
                 let scratch = self.a.new_node(lang, self.a.n(parent).sym, &next, 0);
                 let take_new = self.select_tree(parent, scratch);
                 self.a.nodes.truncate(nl);
                 self.a.kids.truncate(kl);
+                self.a.cold.truncate(cl);
                 if take_new {
                     trailing = trailing2;
                     parent = self.a.new_node(lang, symbol, &next, prod);
@@ -441,9 +607,11 @@ impl<'a> Parser<'a> {
             let state = self.st.state(sv);
             let next_state = lang.next_state(state, symbol);
             if end_of_extra && next_state == state {
-                self.a.n_mut(parent).flags |= F_EXTRA;
+                self.a.n_mut(parent).set_flag(F_EXTRA);
             }
-            self.a.n_mut(parent).dprec += dprec as i32;
+            if dprec != 0 {
+                self.a.add_dprec(parent, dprec as i32);
+            }
             self.st.push(&self.a, sv, parent, false, next_state);
             for &t in &trailing {
                 self.st.push(&self.a, sv, t, false, next_state);
@@ -502,12 +670,49 @@ impl<'a> Parser<'a> {
         self.st.halt(version);
     }
 
+    #[inline]
+    fn try_keyword_fallback(&mut self, state: u16, lookahead: &mut u32) -> Option<u64> {
+        // SAFETY: `USE_AVX2 == false` 无硬件前置要求。
+        unsafe { self.try_keyword_fallback_impl::<false>(state, lookahead) }
+    }
+
+    /// # Safety
+    /// 当 `USE_AVX2 == true` 时，调用方必须已确认当前 CPU 支持 AVX2。
+    #[inline(always)]
+    unsafe fn try_keyword_fallback_impl<const USE_AVX2: bool>(
+        &mut self,
+        state: u16,
+        lookahead: &mut u32,
+    ) -> Option<u64> {
+        let lang = self.lang;
+        if *lookahead == NONE {
+            return None;
+        }
+        let n = *self.a.n(*lookahead);
+        if n.is_keyword() && n.sym != lang.keyword_capture_token && !lang.is_reserved(state, n.sym)
+        {
+            // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+            let alt =
+                unsafe { lang_fast_action::<USE_AVX2>(lang, state, lang.keyword_capture_token) };
+            if alt != FA_EMPTY {
+                let mut c = n;
+                c.sym = lang.keyword_capture_token;
+                let nf = lang.node_flags_fast(c.sym) as u32;
+                c.packed = (c.packed & !((F_VISIBLE | F_NAMED) as u32)) | nf;
+                self.a.nodes.push(c);
+                *lookahead = (self.a.nodes.len() - 1) as u32;
+                return Some(alt);
+            }
+        }
+        None
+    }
+
     /// 官方 `ts_parser__advance`：返回 false 表示超出资源上限。
     pub fn advance(&mut self, version: usize) -> bool {
         let lang = self.lang;
         let mut state = self.st.state(version);
         let mut lookahead = NONE;
-        let mut actions: &'a [Action] = &[];
+        let mut fa = FA_EMPTY;
         let mut needs_lex = true;
         loop {
             if needs_lex {
@@ -516,17 +721,15 @@ impl<'a> Parser<'a> {
                 if self.aborted {
                     return false;
                 }
-                actions = if lookahead != NONE {
-                    lang.actions_for(state, self.a.n(lookahead).sym)
+                let sym = if lookahead != NONE {
+                    self.a.n(lookahead).sym
                 } else {
-                    lang.actions_for(state, 0)
+                    0
                 };
+                fa = lang.fast_action(state, sym);
             }
             self.steps += 1;
-            if self.over_budget()
-                || self.st.nodes[self.st.heads[version].node as usize].depth as usize
-                    > self.limits.max_stack_depth
-            {
+            if self.over_budget() || self.st.depth(version) as usize > self.limits.max_stack_depth {
                 self.aborted = true;
                 return false;
             }
@@ -535,89 +738,518 @@ impl<'a> Parser<'a> {
             } else {
                 0
             };
-            let mut did_reduce = false;
-            let mut last_reduction: Option<usize> = None;
-            for act in actions {
-                match *act {
-                    Action::Shift {
-                        state: s,
-                        extra,
-                        repetition,
-                    } => {
-                        if repetition {
-                            continue;
-                        }
-                        let next = if extra { state } else { s };
+            match fa_tag(fa) {
+                FA_SHIFT => {
+                    if !fa_shift_rep(fa) {
+                        let extra = fa_shift_extra(fa);
+                        let next = if extra { state } else { fa_shift_state(fa) };
                         self.shift(version, next, lookahead, extra);
                         return true;
                     }
-                    Action::Reduce {
-                        symbol,
-                        count,
-                        dprec,
-                        prod,
-                    } => {
-                        let fragile = actions.len() > 1;
-                        let eoe = lookahead == NONE;
-                        if let Some(rv) =
-                            self.reduce(version, symbol, count, dprec, prod, fragile, eoe)
-                        {
-                            last_reduction = Some(rv);
+                    // 仅含 repetition shift 视同无动作，继续走关键字回退/暂停逻辑
+                }
+                FA_REDUCE => {
+                    let eoe = lookahead == NONE;
+                    let rv = self.reduce(
+                        version,
+                        fa_reduce_symbol(fa),
+                        fa_reduce_count(fa),
+                        fa_reduce_dprec(fa),
+                        fa_reduce_prod(fa),
+                        false,
+                        eoe,
+                    );
+                    if let Some(rv) = rv {
+                        self.st.renumber_version(rv, version);
+                        state = self.st.state(version);
+                        if lookahead == NONE {
+                            needs_lex = true;
+                        } else {
+                            fa = lang.fast_action(state, leaf_sym);
                         }
-                        did_reduce = true;
+                        continue;
                     }
-                    Action::Accept => {
-                        self.accept(version, lookahead);
-                        return true;
-                    }
-                    Action::Recover => {
-                        self.recover(version, lookahead);
-                        return true;
-                    }
-                    Action::Header(_) => {}
+                    self.st.halt(version);
+                    return true;
                 }
+                FA_ACCEPT => {
+                    self.accept(version, lookahead);
+                    return true;
+                }
+                FA_RECOVER => {
+                    self.recover(version, lookahead);
+                    return true;
+                }
+                FA_MULTI => {
+                    let start = fa_multi_start(fa);
+                    let len = fa_multi_len(fa);
+                    let actions = &lang.actions[start..start + len];
+                    let mut did_reduce = false;
+                    let mut last_reduction: Option<usize> = None;
+                    for act in actions {
+                        match *act {
+                            Action::Shift {
+                                state: s,
+                                extra,
+                                repetition,
+                            } => {
+                                if repetition {
+                                    continue;
+                                }
+                                let next = if extra { state } else { s };
+                                self.shift(version, next, lookahead, extra);
+                                return true;
+                            }
+                            Action::Reduce {
+                                symbol,
+                                count,
+                                dprec,
+                                prod,
+                            } => {
+                                let eoe = lookahead == NONE;
+                                if let Some(rv) =
+                                    self.reduce(version, symbol, count, dprec, prod, true, eoe)
+                                {
+                                    last_reduction = Some(rv);
+                                }
+                                did_reduce = true;
+                            }
+                            Action::Accept => {
+                                self.accept(version, lookahead);
+                                return true;
+                            }
+                            Action::Recover => {
+                                self.recover(version, lookahead);
+                                return true;
+                            }
+                            Action::Header(_) => {}
+                        }
+                    }
+                    if let Some(rv) = last_reduction {
+                        self.st.renumber_version(rv, version);
+                        state = self.st.state(version);
+                        if lookahead == NONE {
+                            needs_lex = true;
+                        } else {
+                            fa = lang.fast_action(state, leaf_sym);
+                        }
+                        continue;
+                    }
+                    if did_reduce {
+                        self.st.halt(version);
+                        return true;
+                    }
+                }
+                _ => {}
             }
-            if let Some(rv) = last_reduction {
-                self.st.renumber_version(rv, version);
-                state = self.st.state(version);
-                if lookahead == NONE {
-                    needs_lex = true;
-                } else {
-                    actions = lang.actions_for(state, leaf_sym);
-                }
+            if let Some(alt) = self.try_keyword_fallback(state, &mut lookahead) {
+                fa = alt;
                 continue;
             }
-            if did_reduce {
-                self.st.halt(version);
+            if state == ERROR_STATE {
+                self.recover(version, lookahead);
                 return true;
             }
-            if lookahead != NONE {
-                let n = self.a.n(lookahead);
-                if n.flags & F_KEYWORD != 0
-                    && n.sym != lang.keyword_capture_token
-                    && !lang.is_reserved(state, n.sym)
-                {
-                    let alt = lang.actions_for(state, lang.keyword_capture_token);
-                    if !alt.is_empty() {
-                        let mut c = n.clone();
-                        c.sym = lang.keyword_capture_token;
-                        c.flags = (c.flags & !(crate::tree::F_VISIBLE | crate::tree::F_NAMED))
-                            | if lang.visible(c.sym) {
-                                crate::tree::F_VISIBLE
-                            } else {
-                                0
+            self.st.pause(version, lookahead);
+            return true;
+        }
+    }
+
+    /// Elkhound 单版本确定性 LR(1) 紧致主循环（基准 SSE2 / NEON / 标量版）。
+    fn run_single_lr1_base(&mut self, last_position: &mut u32) -> usize {
+        // SAFETY: `USE_AVX2 == false` 无硬件前置要求。
+        unsafe { self.run_single_lr1_impl::<false>(last_position) }
+    }
+
+    /// Elkhound 单版本确定性 LR(1) 紧致主循环（全循环 AVX2 内联版，彻底消除每词元 `vzeroupper`）。
+    ///
+    /// # Safety
+    /// 调用方必须已确认当前 CPU 支持 AVX2。
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn run_single_lr1_avx2(&mut self, last_position: &mut u32) -> usize {
+        // SAFETY: 本函数由 `#[target_feature(enable = "avx2")]` 保护且调用方已检查 CPU 特性。
+        unsafe { self.run_single_lr1_impl::<true>(last_position) }
+    }
+
+    /// Elkhound 单版本确定性 LR(1) 紧致主循环核心：
+    ///
+    /// 在 `version_count == 1 && Active && finished == NONE && state != ERROR_STATE`
+    /// 期间连续处理移入与原地线性归约，跳过每词元 `condense_stack` / `Instant::now` / `Head` 增删；
+    /// 遇 GLR 分叉、错误暂停、接收或超限时无缝交回通用 GLR 调度器，返回下一待推进的版本号。
+    ///
+    /// # Safety
+    /// 当 `USE_AVX2 == true` 时，调用方必须已确认当前 CPU 支持 AVX2。
+    #[inline(always)]
+    unsafe fn run_single_lr1_impl<const USE_AVX2: bool>(
+        &mut self,
+        last_position: &mut u32,
+    ) -> usize {
+        let lang = self.lang;
+        let mut state = self.st.state(0);
+        let mut lookahead = NONE;
+        let mut leaf_sym = 0u16;
+        let mut fa = FA_EMPTY;
+        let mut needs_lex = true;
+
+        loop {
+            if needs_lex {
+                needs_lex = false;
+                // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                lookahead = unsafe { self.lex_impl::<USE_AVX2>(0, state) };
+                if self.aborted {
+                    return 0;
+                }
+                leaf_sym = if lookahead != NONE {
+                    self.a.n(lookahead).sym
+                } else {
+                    0
+                };
+                // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                fa = unsafe { lang_fast_action::<USE_AVX2>(lang, state, leaf_sym) };
+            }
+            self.steps += 1;
+            if self.over_budget() || self.st.depth(0) as usize > self.limits.max_stack_depth {
+                self.aborted = true;
+                return 0;
+            }
+
+            match fa_tag(fa) {
+                FA_SHIFT => {
+                    if !fa_shift_rep(fa) {
+                        let extra = fa_shift_extra(fa);
+                        let next = if extra { state } else { fa_shift_state(fa) };
+                        self.shift(0, next, lookahead, extra);
+                        state = next;
+                        let h0 = &mut self.st.heads[0];
+                        if h0.node_count_at_last_error != 0 {
+                            let nc = self.st.nodes[h0.node as usize].node_count;
+                            if nc < h0.node_count_at_last_error {
+                                h0.node_count_at_last_error = nc;
                             }
-                            | if lang.named(c.sym) {
-                                crate::tree::F_NAMED
-                            } else {
-                                0
-                            };
-                        self.a.nodes.push(c);
-                        lookahead = (self.a.nodes.len() - 1) as u32;
-                        actions = alt;
+                        }
+                        let pos = self.st.position(0).bytes;
+                        if pos > *last_position {
+                            *last_position = pos;
+                        }
+                        if self.a.nodes.len() > MIN_TRIGGER.max(self.live_after.saturating_mul(2))
+                            || self.st.nodes.len()
+                                > ST_MIN_TRIGGER.max(self.live_st_after.saturating_mul(2))
+                        {
+                            self.maybe_compact();
+                        }
+                        if state == ERROR_STATE {
+                            return 0;
+                        }
+                        needs_lex = true;
                         continue;
                     }
                 }
+                FA_REDUCE => {
+                    let eoe = lookahead == NONE;
+                    let sym = fa_reduce_symbol(fa);
+                    let cnt = fa_reduce_count(fa);
+                    let dp = fa_reduce_dprec(fa);
+                    let prod = fa_reduce_prod(fa);
+                    // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                    if unsafe { self.reduce_linear_impl::<USE_AVX2>(sym, cnt, dp, prod, eoe) } {
+                        state = self.st.state(0);
+                        if state == ERROR_STATE && lookahead == NONE {
+                            return 0;
+                        }
+                        if lookahead == NONE {
+                            needs_lex = true;
+                        } else {
+                            // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                            fa = unsafe { lang_fast_action::<USE_AVX2>(lang, state, leaf_sym) };
+                        }
+                        continue;
+                    }
+                    // 越过 linear_base：退回通用 reduce（底层 GSS 可能分叉出多个版本）
+                    if let Some(rv) = self.reduce(0, sym, cnt, dp, prod, false, eoe) {
+                        self.st.renumber_version(rv, 0);
+                        state = self.st.state(0);
+                        if lookahead == NONE {
+                            needs_lex = true;
+                        } else {
+                            // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                            fa = unsafe { lang_fast_action::<USE_AVX2>(lang, state, leaf_sym) };
+                        }
+                        if self.st.version_count() == 1
+                            && self.st.heads[0].status == Status::Active
+                            && state != ERROR_STATE
+                        {
+                            continue;
+                        }
+                        if !self.advance_rest(0, state, lookahead, leaf_sym, fa, needs_lex) {
+                            return 0;
+                        }
+                        let pos = self.st.position(0).bytes;
+                        if !self.st.is_active(0) || pos > *last_position {
+                            if pos > *last_position {
+                                *last_position = pos;
+                            }
+                            return 1;
+                        }
+                        return 0;
+                    }
+                    self.st.halt(0);
+                    return 1;
+                }
+                FA_ACCEPT => {
+                    self.accept(0, lookahead);
+                    return 1;
+                }
+                FA_RECOVER => {
+                    self.recover(0, lookahead);
+                    let pos = self.st.position(0).bytes;
+                    if !self.st.is_active(0) || pos > *last_position {
+                        if pos > *last_position {
+                            *last_position = pos;
+                        }
+                        return 1;
+                    }
+                    return 0;
+                }
+                FA_MULTI => {
+                    let start = fa_multi_start(fa);
+                    let len = fa_multi_len(fa);
+                    let actions = &lang.actions[start..start + len];
+                    let mut did_reduce = false;
+                    let mut last_reduction: Option<usize> = None;
+                    for act in actions {
+                        match *act {
+                            Action::Shift {
+                                state: s,
+                                extra,
+                                repetition,
+                            } => {
+                                if repetition {
+                                    continue;
+                                }
+                                let next = if extra { state } else { s };
+                                self.shift(0, next, lookahead, extra);
+                                let pos = self.st.position(0).bytes;
+                                if pos > *last_position {
+                                    *last_position = pos;
+                                    return 1;
+                                }
+                                return 0;
+                            }
+                            Action::Reduce {
+                                symbol,
+                                count,
+                                dprec,
+                                prod,
+                            } => {
+                                let eoe = lookahead == NONE;
+                                if let Some(rv) =
+                                    self.reduce(0, symbol, count, dprec, prod, true, eoe)
+                                {
+                                    last_reduction = Some(rv);
+                                }
+                                did_reduce = true;
+                            }
+                            Action::Accept => {
+                                self.accept(0, lookahead);
+                                return 1;
+                            }
+                            Action::Recover => {
+                                self.recover(0, lookahead);
+                                return 1;
+                            }
+                            Action::Header(_) => {}
+                        }
+                    }
+                    if let Some(rv) = last_reduction {
+                        self.st.renumber_version(rv, 0);
+                        state = self.st.state(0);
+                        if lookahead == NONE {
+                            needs_lex = true;
+                        } else {
+                            // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+                            fa = unsafe { lang_fast_action::<USE_AVX2>(lang, state, leaf_sym) };
+                        }
+                        if self.st.version_count() == 1
+                            && self.st.heads[0].status == Status::Active
+                            && state != ERROR_STATE
+                        {
+                            continue;
+                        }
+                        // 已分叉出多版本：继续完成 version 0 本次 advance
+                        if !self.advance_rest(0, state, lookahead, leaf_sym, fa, needs_lex) {
+                            return 0;
+                        }
+                        let pos = self.st.position(0).bytes;
+                        if !self.st.is_active(0) || pos > *last_position {
+                            if pos > *last_position {
+                                *last_position = pos;
+                            }
+                            return 1;
+                        }
+                        return 0;
+                    }
+                    if did_reduce {
+                        self.st.halt(0);
+                        return 1;
+                    }
+                }
+                _ => {}
+            }
+
+            // SAFETY: 透传本函数的 `USE_AVX2` 契约。
+            if let Some(alt) =
+                unsafe { self.try_keyword_fallback_impl::<USE_AVX2>(state, &mut lookahead) }
+            {
+                leaf_sym = self.a.n(lookahead).sym;
+                fa = alt;
+                continue;
+            }
+            if state == ERROR_STATE {
+                self.recover(0, lookahead);
+                return 1;
+            }
+            self.st.pause(0, lookahead);
+            return 1;
+        }
+    }
+
+    /// 接续完成已持有前瞻记号的 `advance`（仅在单版本快路径内刚发生 GLR 分叉时调用）。
+    fn advance_rest(
+        &mut self,
+        version: usize,
+        mut state: u16,
+        mut lookahead: u32,
+        mut leaf_sym: u16,
+        mut fa: u64,
+        mut needs_lex: bool,
+    ) -> bool {
+        let lang = self.lang;
+        loop {
+            if needs_lex {
+                needs_lex = false;
+                lookahead = self.lex(version, state);
+                if self.aborted {
+                    return false;
+                }
+                leaf_sym = if lookahead != NONE {
+                    self.a.n(lookahead).sym
+                } else {
+                    0
+                };
+                fa = lang.fast_action(state, leaf_sym);
+            }
+            self.steps += 1;
+            if self.over_budget() || self.st.depth(version) as usize > self.limits.max_stack_depth {
+                self.aborted = true;
+                return false;
+            }
+            match fa_tag(fa) {
+                FA_SHIFT => {
+                    if !fa_shift_rep(fa) {
+                        let extra = fa_shift_extra(fa);
+                        let next = if extra { state } else { fa_shift_state(fa) };
+                        self.shift(version, next, lookahead, extra);
+                        return true;
+                    }
+                }
+                FA_REDUCE => {
+                    let eoe = lookahead == NONE;
+                    if let Some(rv) = self.reduce(
+                        version,
+                        fa_reduce_symbol(fa),
+                        fa_reduce_count(fa),
+                        fa_reduce_dprec(fa),
+                        fa_reduce_prod(fa),
+                        false,
+                        eoe,
+                    ) {
+                        self.st.renumber_version(rv, version);
+                        state = self.st.state(version);
+                        if lookahead == NONE {
+                            needs_lex = true;
+                        } else {
+                            fa = lang.fast_action(state, leaf_sym);
+                        }
+                        continue;
+                    }
+                    self.st.halt(version);
+                    return true;
+                }
+                FA_ACCEPT => {
+                    self.accept(version, lookahead);
+                    return true;
+                }
+                FA_RECOVER => {
+                    self.recover(version, lookahead);
+                    return true;
+                }
+                FA_MULTI => {
+                    let start = fa_multi_start(fa);
+                    let len = fa_multi_len(fa);
+                    let actions = &lang.actions[start..start + len];
+                    let mut did_reduce = false;
+                    let mut last_reduction: Option<usize> = None;
+                    for act in actions {
+                        match *act {
+                            Action::Shift {
+                                state: s,
+                                extra,
+                                repetition,
+                            } => {
+                                if repetition {
+                                    continue;
+                                }
+                                let next = if extra { state } else { s };
+                                self.shift(version, next, lookahead, extra);
+                                return true;
+                            }
+                            Action::Reduce {
+                                symbol,
+                                count,
+                                dprec,
+                                prod,
+                            } => {
+                                let eoe = lookahead == NONE;
+                                if let Some(rv) =
+                                    self.reduce(version, symbol, count, dprec, prod, true, eoe)
+                                {
+                                    last_reduction = Some(rv);
+                                }
+                                did_reduce = true;
+                            }
+                            Action::Accept => {
+                                self.accept(version, lookahead);
+                                return true;
+                            }
+                            Action::Recover => {
+                                self.recover(version, lookahead);
+                                return true;
+                            }
+                            Action::Header(_) => {}
+                        }
+                    }
+                    if let Some(rv) = last_reduction {
+                        self.st.renumber_version(rv, version);
+                        state = self.st.state(version);
+                        if lookahead == NONE {
+                            needs_lex = true;
+                        } else {
+                            fa = lang.fast_action(state, leaf_sym);
+                        }
+                        continue;
+                    }
+                    if did_reduce {
+                        self.st.halt(version);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            if let Some(alt) = self.try_keyword_fallback(state, &mut lookahead) {
+                leaf_sym = self.a.n(lookahead).sym;
+                fa = alt;
+                continue;
             }
             if state == ERROR_STATE {
                 self.recover(version, lookahead);
@@ -630,10 +1262,33 @@ impl<'a> Parser<'a> {
 
     /// 主循环。成功后根节点在 `self.finished`（可能是 NONE）。
     pub fn run(&mut self) {
-        let (mut position, mut last_position);
-        last_position = 0u32;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = crate::hw::has_avx2();
+        let mut last_position = 0u32;
         loop {
             let mut version = 0usize;
+            if self.st.version_count() == 1
+                && self.st.heads[0].status == Status::Active
+                && self.finished == NONE
+                && self.st.state(0) != ERROR_STATE
+            {
+                version = {
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        // SAFETY: 已通过 `crate::hw::has_avx2()` 验证当前 CPU 支持 AVX2。
+                        unsafe { self.run_single_lr1_avx2(&mut last_position) }
+                    } else {
+                        self.run_single_lr1_base(&mut last_position)
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        self.run_single_lr1_base(&mut last_position)
+                    }
+                };
+                if self.aborted {
+                    return;
+                }
+            }
             let version_count;
             loop {
                 let vc = self.st.version_count();
@@ -645,7 +1300,7 @@ impl<'a> Parser<'a> {
                     if !self.advance(version) {
                         return;
                     }
-                    position = self.st.position(version).bytes;
+                    let position = self.st.position(version).bytes;
                     if position > last_position || (version > 0 && position == last_position) {
                         last_position = position;
                         break;
@@ -654,11 +1309,11 @@ impl<'a> Parser<'a> {
                 version += 1;
             }
             let min_cost = self.condense_stack();
-            if self.aborted || self.check_timeout_now() {
+            if self.aborted || (self.clock_ticks == 0 && self.check_timeout_now()) {
                 return;
             }
             self.maybe_compact();
-            if self.finished != NONE && self.a.n(self.finished).cost() < min_cost {
+            if self.finished != NONE && self.a.cost(self.finished) < min_cost {
                 self.st.clear();
                 break;
             }

@@ -307,20 +307,29 @@ impl Bash {
                         lx.next();
                         if lx.lookahead() == '(' || lx.lookahead() == '{' {
                             lx.set_result(EXTGLOB_PATTERN as u16);
-                            self.last_glob_paren_depth = paren as u8;
+                            if self.last_glob_paren_depth != paren as u8 {
+                                self.last_glob_paren_depth = paren as u8;
+                                self.mutated = true;
+                            }
                             return Nx::Ret(saw_non_alphadot);
                         }
                     }
                     if was_space {
                         lx.mark_end();
                         lx.set_result(EXTGLOB_PATTERN as u16);
-                        self.last_glob_paren_depth = 0;
+                        if self.last_glob_paren_depth != 0 {
+                            self.last_glob_paren_depth = 0;
+                            self.mutated = true;
+                        }
                         return Nx::Ret(saw_non_alphadot);
                     }
                     if lx.lookahead() == '"' {
                         lx.mark_end();
                         lx.set_result(EXTGLOB_PATTERN as u16);
-                        self.last_glob_paren_depth = 0;
+                        if self.last_glob_paren_depth != 0 {
+                            self.last_glob_paren_depth = 0;
+                            self.mutated = true;
+                        }
                         return Nx::Ret(saw_non_alphadot);
                     }
                     if lx.lookahead() == '\\' {
@@ -345,10 +354,16 @@ impl Bash {
                 }
             }
             lx.set_result(EXTGLOB_PATTERN as u16);
-            self.last_glob_paren_depth = 0;
+            if self.last_glob_paren_depth != 0 {
+                self.last_glob_paren_depth = 0;
+                self.mutated = true;
+            }
             return Nx::Ret(saw_non_alphadot);
         }
-        self.last_glob_paren_depth = 0;
+        if self.last_glob_paren_depth != 0 {
+            self.last_glob_paren_depth = 0;
+            self.mutated = true;
+        }
         Nx::Ret(false)
     }
 

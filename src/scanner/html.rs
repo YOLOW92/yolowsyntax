@@ -163,63 +163,169 @@ struct Tag {
     custom: Vec<u8>,
 }
 
-/// `lower`：Svelte 的标签名保留大小写，表里的名字按小写比较（大写开头的是组件，算自定义）。
-fn type_for_name(name: &[u8], lower: bool) -> u8 {
-    let eq = |n: &str| {
-        if lower {
-            n.to_ascii_lowercase().as_bytes() == name
-        } else {
-            n.as_bytes() == name
+const fn bytes_cmp(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+    let mut i = 0;
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    while i < n {
+        if a[i] < b[i] {
+            return core::cmp::Ordering::Less;
         }
-    };
-    if let Some(i) = VOID_NAMES.iter().position(|n| eq(n)) {
-        return i as u8;
+        if a[i] > b[i] {
+            return core::cmp::Ordering::Greater;
+        }
+        i += 1;
     }
-    if let Some(i) = OTHER_NAMES.iter().position(|n| eq(n)) {
-        return END_OF_VOID_TAGS + 1 + i as u8;
+    if a.len() < b.len() {
+        core::cmp::Ordering::Less
+    } else if a.len() > b.len() {
+        core::cmp::Ordering::Greater
+    } else {
+        core::cmp::Ordering::Equal
+    }
+}
+
+const fn tag_id_const(name: &[u8]) -> u8 {
+    let mut i = 0;
+    while i < VOID_NAMES.len() {
+        if matches!(
+            bytes_cmp(VOID_NAMES[i].as_bytes(), name),
+            core::cmp::Ordering::Equal
+        ) {
+            return i as u8;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < OTHER_NAMES.len() {
+        if matches!(
+            bytes_cmp(OTHER_NAMES[j].as_bytes(), name),
+            core::cmp::Ordering::Equal
+        ) {
+            return END_OF_VOID_TAGS + 1 + j as u8;
+        }
+        j += 1;
     }
     CUSTOM
 }
 
-fn type_is(kind: u8, name: &str) -> bool {
-    kind != CUSTOM && type_for_name(name.as_bytes(), false) == kind
+// 编译期证明 `VOID_NAMES` 与 `OTHER_NAMES` 均严格升序，保证运行时二分查找 100% 精确。
+const _: () = {
+    let mut i = 1;
+    while i < VOID_NAMES.len() {
+        assert!(matches!(
+            bytes_cmp(VOID_NAMES[i - 1].as_bytes(), VOID_NAMES[i].as_bytes()),
+            core::cmp::Ordering::Less
+        ));
+        i += 1;
+    }
+    let mut j = 1;
+    while j < OTHER_NAMES.len() {
+        assert!(matches!(
+            bytes_cmp(OTHER_NAMES[j - 1].as_bytes(), OTHER_NAMES[j].as_bytes()),
+            core::cmp::Ordering::Less
+        ));
+        j += 1;
+    }
+};
+
+const TAG_COL: u8 = tag_id_const(b"COL");
+const TAG_COLGROUP: u8 = tag_id_const(b"COLGROUP");
+const TAG_DD: u8 = tag_id_const(b"DD");
+const TAG_DT: u8 = tag_id_const(b"DT");
+const TAG_LI: u8 = tag_id_const(b"LI");
+const TAG_OPTGROUP: u8 = tag_id_const(b"OPTGROUP");
+const TAG_P: u8 = tag_id_const(b"P");
+const TAG_RB: u8 = tag_id_const(b"RB");
+const TAG_RP: u8 = tag_id_const(b"RP");
+const TAG_RT: u8 = tag_id_const(b"RT");
+const TAG_TD: u8 = tag_id_const(b"TD");
+const TAG_TH: u8 = tag_id_const(b"TH");
+const TAG_TR: u8 = tag_id_const(b"TR");
+const TAG_HTML: u8 = tag_id_const(b"HTML");
+const TAG_HEAD: u8 = tag_id_const(b"HEAD");
+const TAG_BODY: u8 = tag_id_const(b"BODY");
+const TAG_SCRIPT: u8 = tag_id_const(b"SCRIPT");
+const TAG_STYLE: u8 = tag_id_const(b"STYLE");
+const TAG_TEMPLATE: u8 = tag_id_const(b"TEMPLATE");
+
+const NOT_IN_PARAGRAPHS_MASK: u128 = {
+    let mut m = 0u128;
+    let mut i = 0;
+    while i < NOT_IN_PARAGRAPHS.len() {
+        let id = tag_id_const(NOT_IN_PARAGRAPHS[i].as_bytes());
+        assert!(id < 128);
+        m |= 1u128 << id;
+        i += 1;
+    }
+    m
+};
+
+#[inline]
+fn cmp_upper_vs_lower(upper_table: &[u8], lower_input: &[u8]) -> core::cmp::Ordering {
+    let n = upper_table.len().min(lower_input.len());
+    for i in 0..n {
+        let a = upper_table[i].to_ascii_lowercase();
+        let b = lower_input[i];
+        if a != b {
+            return a.cmp(&b);
+        }
+    }
+    upper_table.len().cmp(&lower_input.len())
+}
+
+/// `lower`：Svelte 的标签名保留大小写，表里的名字按小写比较（大写开头的是组件，算自定义）；零堆分配 O(log N) 二分。
+#[inline]
+fn type_for_name(name: &[u8], lower: bool) -> u8 {
+    if lower {
+        if let Ok(i) = VOID_NAMES.binary_search_by(|n| cmp_upper_vs_lower(n.as_bytes(), name)) {
+            return i as u8;
+        }
+        if let Ok(i) = OTHER_NAMES.binary_search_by(|n| cmp_upper_vs_lower(n.as_bytes(), name)) {
+            return END_OF_VOID_TAGS + 1 + i as u8;
+        }
+    } else {
+        if let Ok(i) = VOID_NAMES.binary_search_by(|n| n.as_bytes().cmp(name)) {
+            return i as u8;
+        }
+        if let Ok(i) = OTHER_NAMES.binary_search_by(|n| n.as_bytes().cmp(name)) {
+            return END_OF_VOID_TAGS + 1 + i as u8;
+        }
+    }
+    CUSTOM
 }
 
 impl Tag {
-    fn for_name(name: Vec<u8>, lower: bool) -> Tag {
-        let kind = type_for_name(&name, lower);
+    #[inline]
+    fn for_name_slice(name: &[u8], lower: bool) -> Tag {
+        let kind = type_for_name(name, lower);
         Tag {
             kind,
-            custom: if kind == CUSTOM { name } else { Vec::new() },
+            custom: if kind == CUSTOM {
+                name.to_vec()
+            } else {
+                Vec::new()
+            },
         }
     }
 
+    #[inline(always)]
     fn is_void(&self) -> bool {
         self.kind < END_OF_VOID_TAGS
     }
 
+    #[inline(always)]
     fn can_contain(&self, other: &Tag) -> bool {
         let c = other.kind;
-        let is = |n: &str| type_is(c, n);
-        let me = |n: &str| type_is(self.kind, n);
-        if me("LI") {
-            !is("LI")
-        } else if me("DT") || me("DD") {
-            !is("DT") && !is("DD")
-        } else if me("P") {
-            !NOT_IN_PARAGRAPHS.iter().any(|n| is(n))
-        } else if me("COLGROUP") {
-            is("COL")
-        } else if me("RB") || me("RT") || me("RP") {
-            !is("RB") && !is("RT") && !is("RP")
-        } else if me("OPTGROUP") {
-            !is("OPTGROUP")
-        } else if me("TR") {
-            !is("TR")
-        } else if me("TD") || me("TH") {
-            !is("TD") && !is("TH") && !is("TR")
-        } else {
-            true
+        match self.kind {
+            TAG_LI => c != TAG_LI,
+            TAG_DT | TAG_DD => c != TAG_DT && c != TAG_DD,
+            TAG_P => c >= 128 || ((NOT_IN_PARAGRAPHS_MASK >> c) & 1) == 0,
+            TAG_COLGROUP => c == TAG_COL,
+            TAG_RB | TAG_RT | TAG_RP => c != TAG_RB && c != TAG_RT && c != TAG_RP,
+            TAG_OPTGROUP => c != TAG_OPTGROUP,
+            TAG_TR => c != TAG_TR,
+            TAG_TD | TAG_TH => c != TAG_TD && c != TAG_TH && c != TAG_TR,
+            _ => true,
         }
     }
 }
@@ -251,21 +357,75 @@ impl Html {
     }
 }
 
+#[inline(always)]
 fn upper(c: char) -> u8 {
-    c.to_uppercase().next().unwrap_or(c) as u32 as u8
+    let u = c as u32;
+    if u < 128 {
+        (u as u8).to_ascii_uppercase()
+    } else {
+        c.to_uppercase().next().unwrap_or(c) as u32 as u8
+    }
 }
 
-fn scan_tag_name(lx: &mut ScanLexer, svelte: bool) -> Vec<u8> {
-    let mut name = Vec::new();
-    while lx.lookahead().is_alphanumeric()
-        || matches!(lx.lookahead(), '-' | ':')
-        || (svelte && lx.lookahead() == '.')
-    {
-        name.push(if svelte {
-            lx.lookahead() as u32 as u8
+/// 栈内 32 字节小缓冲扫描标签名，99% 标准 HTML/Svelte 标签零堆分配。
+struct TagNameBuf {
+    inline: [u8; 32],
+    len: usize,
+    overflow: Vec<u8>,
+}
+
+impl TagNameBuf {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            inline: [0; 32],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+    #[inline(always)]
+    fn push(&mut self, b: u8) {
+        if self.overflow.is_empty() && self.len < 32 {
+            self.inline[self.len] = b;
+            self.len += 1;
         } else {
-            upper(lx.lookahead())
-        });
+            if self.overflow.is_empty() {
+                self.overflow.reserve(64);
+                self.overflow.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.overflow.push(b);
+        }
+    }
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.overflow
+        }
+    }
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.overflow.is_empty()
+    }
+}
+
+#[inline]
+fn scan_tag_name(lx: &mut ScanLexer, svelte: bool) -> TagNameBuf {
+    let mut name = TagNameBuf::new();
+    loop {
+        let c = lx.lookahead();
+        let u = c as u32;
+        let ok = if u < 128 {
+            let b = u as u8;
+            b.is_ascii_alphanumeric() || b == b'-' || b == b':' || (svelte && b == b'.')
+        } else {
+            c.is_alphanumeric()
+        };
+        if !ok {
+            break;
+        }
+        name.push(if svelte { u as u8 } else { upper(c) });
         lx.next();
     }
     name
@@ -303,7 +463,7 @@ impl Html {
             return false;
         };
         lx.mark_end();
-        let delim: &[u8] = if type_is(top.kind, "SCRIPT") {
+        let delim: &[u8] = if top.kind == TAG_SCRIPT {
             b"</SCRIPT"
         } else {
             b"</STYLE"
@@ -340,7 +500,7 @@ impl Html {
         if name.is_empty() && !lx.eof() {
             return false;
         }
-        let next = Tag::for_name(name, self.svelte);
+        let next = Tag::for_name_slice(name.as_slice(), self.svelte);
         if closing {
             if self.tags.last() == Some(&next) {
                 return false;
@@ -352,10 +512,7 @@ impl Html {
             }
         } else if let Some(parent) = self.tags.last()
             && (!parent.can_contain(&next)
-                || ((type_is(parent.kind, "HTML")
-                    || type_is(parent.kind, "HEAD")
-                    || type_is(parent.kind, "BODY"))
-                    && lx.eof()))
+                || (matches!(parent.kind, TAG_HTML | TAG_HEAD | TAG_BODY) && lx.eof()))
         {
             self.tags.pop();
             lx.set_result(IMPLICIT_END_TAG as u16);
@@ -369,12 +526,12 @@ impl Html {
         if name.is_empty() {
             return false;
         }
-        let tag = Tag::for_name(name, self.svelte);
-        let sym = if self.vue && type_is(tag.kind, "TEMPLATE") {
+        let tag = Tag::for_name_slice(name.as_slice(), self.svelte);
+        let sym = if self.vue && tag.kind == TAG_TEMPLATE {
             super::vue::TEMPLATE_START_TAG_NAME
-        } else if type_is(tag.kind, "SCRIPT") {
+        } else if tag.kind == TAG_SCRIPT {
             SCRIPT_START_TAG_NAME
-        } else if type_is(tag.kind, "STYLE") {
+        } else if tag.kind == TAG_STYLE {
             STYLE_START_TAG_NAME
         } else {
             START_TAG_NAME
@@ -389,8 +546,13 @@ impl Html {
         if name.is_empty() {
             return false;
         }
-        let tag = Tag::for_name(name, self.svelte);
-        if self.tags.last() == Some(&tag) {
+        let s = name.as_slice();
+        let kind = type_for_name(s, self.svelte);
+        let matches_top = self
+            .tags
+            .last()
+            .is_some_and(|top| top.kind == kind && (kind != CUSTOM || top.custom.as_slice() == s));
+        if matches_top {
             self.tags.pop();
             lx.set_result(END_TAG_NAME as u16);
         } else {

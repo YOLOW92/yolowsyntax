@@ -11,7 +11,7 @@ fn main() {
         Ok(l) => {
             let raw = l.to_bytes();
             let out = if a[2].ends_with(".z") {
-                yolowzstd::compress_with(&raw, &yolowzstd::CompressOptions::new(19))
+                yolowzstd::compress_with(&raw, &yolowzstd::CompressOptions::new(22))
             } else {
                 raw.clone()
             };

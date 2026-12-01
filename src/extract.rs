@@ -1,11 +1,15 @@
-//! 从语法树提取大纲：函数、类、导入，以及按顶层符号切成的分段。
+//! 从语法树直接提取大纲：函数、类、导入，以及按顶层符号切成的分段。
 //!
+//! 直接在 `ParseTree::arena` 上按需展开可见子节点，不构造中间节点树、不遍历函数体与表达式子树、
+//! 错误字节按 `cost == 0` O(1) 剪枝，行首索引采用延迟 SIMD 扫描。
 //! 输入不可信：大小、时间、符号数都有上限，任何失败都返回 `None`，由调用方退回成一整块代码。
 
 use crate::Limits;
-use crate::api::{Ev, parse};
+use crate::api::{ParseTree, parse};
+use crate::hw;
 use crate::langs::{Cont, Lang, Rule, Sp, is_leading, rule};
 use crate::table::Language;
+use crate::tree::Arena;
 
 /// 超过这个大小不解析。
 const MAX_INPUT: usize = 2 << 20;
@@ -59,13 +63,168 @@ pub struct Outline {
 /// 提取大纲。不支持的语言、过大的文件、解析不干净或没有符号的文件返回 `None`。
 pub fn outline(tag: &str, source: &str) -> Option<Outline> {
     let lang = Lang::from_tag(tag)?;
-    if source.is_empty() || source.len() > MAX_INPUT {
+    if source.is_empty() || source.len() > MAX_INPUT || !lang.has_outline_rules() {
         return None;
     }
     // 输入不可信：运行时的 panic 不能带崩调用方，退回成一整块代码就好
     std::panic::catch_unwind(|| run(lang, source))
         .ok()
         .flatten()
+}
+
+/// 竞技场中某个可见节点的轻量视图（零堆分配、不展开其后代）。
+#[derive(Clone, Copy)]
+struct VItem {
+    id: u32,
+    offset: u32,
+    kind: &'static str,
+    field: Option<&'static str>,
+    start: usize,
+    end: usize,
+}
+
+/// 按 `cost == 0` O(1) 剪枝统计顶层 `ERROR` 节点覆盖的字节数，结果与全量 `visit` 完全一致。
+fn sum_error_bytes(tree: &ParseTree, table: &'static Language) -> usize {
+    let arena = &tree.arena;
+    if !tree.has_error() && !arena.n(tree.root).is_error() {
+        return 0;
+    }
+    let mut error_bytes = 0usize;
+    // (node_id, alias, alias_named)
+    let mut stack = vec![(tree.root, 0u16, false)];
+    while let Some((id, alias, alias_named)) = stack.pop() {
+        let node = arena.n(id);
+        let visible = node.missing()
+            || if alias != 0 {
+                alias_named
+            } else {
+                node.visible() && node.named()
+            };
+        if visible && node.is_error() {
+            error_bytes += node.size.bytes as usize;
+            continue;
+        }
+        if arena.cost(id) == 0 || node.child_count() == 0 {
+            continue;
+        }
+        let kids = arena.children(id);
+        let alias_seq = table.alias_sequence(node.prod);
+        let mut structural = 0usize;
+        // 统计非顺序敏感，直接遍历并仅压入含错或本身为错的子节点
+        for &child in kids {
+            let cn = arena.n(child);
+            let mut calias = 0u16;
+            let mut calias_named = false;
+            if !cn.extra() {
+                if let Some(seq) = alias_seq {
+                    calias = seq.get(structural).copied().unwrap_or(0);
+                    calias_named = calias != 0 && table.named(calias);
+                }
+                structural += 1;
+            }
+            if cn.is_error() || arena.cost(child) > 0 {
+                stack.push((child, calias, calias_named));
+            }
+        }
+    }
+    error_bytes
+}
+
+/// 迭代展开任意节点（可见或不可见）的直接可见子节点，语义与 `ParseTree::visit` 严格一致。
+fn collect_visible_children(
+    arena: &Arena,
+    table: &'static Language,
+    parent_id: u32,
+    parent_offset: u32,
+    parent_visible: bool,
+    parent_field: Option<u16>,
+    out: &mut Vec<VItem>,
+) {
+    struct ExpFrame {
+        id: u32,
+        visible: bool,
+        field: Option<u16>,
+        child_index: usize,
+        structural: usize,
+        next_offset: u32,
+    }
+
+    let mut stack = vec![ExpFrame {
+        id: parent_id,
+        visible: parent_visible,
+        field: parent_field,
+        child_index: 0,
+        structural: 0,
+        next_offset: parent_offset,
+    }];
+
+    while let Some(top) = stack.len().checked_sub(1) {
+        let pid = stack[top].id;
+        let node = arena.n(pid);
+        let ci = stack[top].child_index;
+        if ci >= node.child_count() as usize {
+            stack.pop();
+            continue;
+        }
+        let child = arena.children(pid)[ci];
+        let cn = arena.n(child);
+        let cur_offset = stack[top].next_offset;
+        let p_vis = stack[top].visible;
+        let p_field = stack[top].field;
+
+        let mut alias = 0u16;
+        let mut alias_named = false;
+        let mut field = None;
+        if !cn.extra() {
+            let st_idx = stack[top].structural;
+            if let Some(seq) = table.alias_sequence(node.prod) {
+                alias = seq.get(st_idx).copied().unwrap_or(0);
+                alias_named = alias != 0 && table.named(alias);
+            }
+            field = if p_vis { None } else { p_field };
+            if let Some(&(s, l)) = table.field_map_slices.get(node.prod as usize) {
+                let start_i = s as usize;
+                for &(fid, cidx, inh) in &table.field_map_entries[start_i..start_i + l as usize] {
+                    if !inh && cidx as usize == st_idx {
+                        field = Some(fid);
+                        break;
+                    }
+                }
+            }
+            stack[top].structural = st_idx + 1;
+        }
+        stack[top].next_offset = cur_offset + cn.total().bytes;
+        stack[top].child_index = ci + 1;
+
+        let vis = cn.missing()
+            || if alias != 0 {
+                alias_named
+            } else {
+                cn.visible() && cn.named()
+            };
+        if vis {
+            let sym = if alias != 0 { alias } else { cn.sym };
+            let start = (cur_offset + cn.padding.bytes) as usize;
+            let end = start + cn.size.bytes as usize;
+            out.push(VItem {
+                id: child,
+                offset: cur_offset,
+                kind: table.symbol_name(sym),
+                field: field.map(|f| table.field_name(f)),
+                start,
+                end,
+            });
+        } else if cn.child_count() > 0 {
+            stack.push(ExpFrame {
+                id: child,
+                visible: false,
+                field,
+                child_index: 0,
+                structural: 0,
+                next_offset: cur_offset,
+            });
+        }
+    }
 }
 
 fn run(lang: Lang, source: &str) -> Option<Outline> {
@@ -78,19 +237,54 @@ fn run(lang: Lang, source: &str) -> Option<Outline> {
     if tree.truncated {
         return None;
     }
-    let nodes = Nodes::build(&tree, table)?;
-    if nodes.error_bytes * 100 > source.len() * MAX_ERROR_PERCENT {
+    let error_bytes = sum_error_bytes(&tree, table);
+    if error_bytes * 100 > source.len() * MAX_ERROR_PERCENT {
         return None;
     }
     let mut w = Walker {
         lang,
         source,
-        nodes: &nodes,
-        lines: line_starts(source),
+        arena: &tree.arena,
+        table,
+        lines: Vec::new(),
         out: Outline::default(),
     };
-    let mut elements = Vec::new();
-    w.flatten(nodes.top(), 0, &mut elements);
+
+    // 确定顶层可见元素列表（与旧 Nodes::top() 完全等价）
+    let root_node = tree.arena.n(tree.root);
+    let root_vis = root_node.missing() || (root_node.visible() && root_node.named());
+    let mut top_items = Vec::new();
+    if root_vis {
+        collect_visible_children(&tree.arena, table, tree.root, 0, true, None, &mut top_items);
+    } else {
+        collect_visible_children(
+            &tree.arena,
+            table,
+            tree.root,
+            0,
+            false,
+            None,
+            &mut top_items,
+        );
+        if top_items.len() == 1 {
+            let only = top_items[0];
+            top_items.clear();
+            collect_visible_children(
+                &tree.arena,
+                table,
+                only.id,
+                only.offset,
+                true,
+                None,
+                &mut top_items,
+            );
+        }
+    }
+
+    let mut elements = Vec::with_capacity(top_items.len());
+    for item in top_items {
+        w.flatten_item(item, 0, &mut elements);
+    }
     let mut anchors = Vec::new();
     let single_scope = w.single_scope(&elements);
     for (i, &e) in elements.iter().enumerate() {
@@ -103,7 +297,7 @@ fn run(lang: Lang, source: &str) -> Option<Outline> {
         if w.out.symbols.len() > before
             && let Some(title) = first
         {
-            anchors.push((w.anchor_start(&elements, i), nodes.n[e].end, title));
+            anchors.push((w.anchor_start(&elements, i), e.end, title));
         }
     }
     if w.out.symbols.is_empty() {
@@ -150,107 +344,64 @@ fn sections(source: &str, anchors: Vec<(usize, usize, String)>) -> Vec<Section> 
     out
 }
 
+#[inline]
 fn line_end(source: &str, at: usize) -> usize {
     match source
         .as_bytes()
         .get(at..)
-        .and_then(|b| b.iter().position(|&c| c == b'\n'))
+        .and_then(|b| hw::find_byte(b, b'\n'))
     {
         Some(p) => at + p + 1,
         None => source.len(),
     }
 }
 
-fn line_starts(source: &str) -> Vec<usize> {
-    let mut v = vec![0];
-    v.extend(
-        source
-            .bytes()
-            .enumerate()
-            .filter(|(_, b)| *b == b'\n')
-            .map(|(i, _)| i + 1),
-    );
-    v
-}
-
-struct Node {
-    kind: &'static str,
-    field: Option<&'static str>,
-    start: usize,
-    end: usize,
-    children: Vec<u32>,
-}
-
-/// 把遍历事件收成一棵可以随意访问的树。下标 0 是虚拟根。
-struct Nodes {
-    n: Vec<Node>,
-    error_bytes: usize,
-}
-
-impl Nodes {
-    fn build(tree: &crate::api::ParseTree, table: &'static Language) -> Option<Nodes> {
-        let mut n = vec![Node {
-            kind: "",
-            field: None,
-            start: 0,
-            end: 0,
-            children: Vec::new(),
-        }];
-        let mut stack = vec![(0u32, false)];
-        let mut error_bytes = 0usize;
-        tree.visit(table, |ev| match ev {
-            Ev::Open(v) => {
-                let id = n.len() as u32;
-                let (parent, in_error) = *stack.last().unwrap_or(&(0, false));
-                if v.error && !in_error {
-                    error_bytes += v.end.saturating_sub(v.start);
-                }
-                n.push(Node {
-                    kind: v.kind,
-                    field: v.field,
-                    start: v.start,
-                    end: v.end,
-                    children: Vec::new(),
-                });
-                n[parent as usize].children.push(id);
-                stack.push((id, in_error || v.error));
-            }
-            Ev::Close => {
-                stack.pop();
-            }
-        });
-        Some(Nodes { n, error_bytes })
-    }
-
-    /// 真正的根：可见的根节点是虚拟根唯一的孩子。
-    fn top(&self) -> usize {
-        match self.n[0].children.as_slice() {
-            [only] => *only as usize,
-            _ => 0,
-        }
-    }
-
-    fn field(&self, id: usize, name: &str) -> Option<usize> {
-        self.n[id]
-            .children
-            .iter()
-            .map(|&c| c as usize)
-            .find(|&c| self.n[c].field == Some(name))
-    }
-}
-
 struct Walker<'a> {
     lang: Lang,
     source: &'a str,
-    nodes: &'a Nodes,
+    arena: &'a Arena,
+    table: &'static Language,
     lines: Vec<usize>,
     out: Outline,
 }
 
 impl Walker<'_> {
-    fn text(&self, id: usize) -> &str {
-        let n = &self.nodes.n[id];
-        self.source.get(n.start..n.end).unwrap_or("")
+    #[inline]
+    fn ensure_lines(&mut self) {
+        if self.lines.is_empty() {
+            hw::find_line_starts(self.source.as_bytes(), &mut self.lines);
+        }
+    }
+
+    #[inline]
+    fn children_of(&self, item: VItem) -> Vec<VItem> {
+        let mut out = Vec::new();
+        collect_visible_children(
+            self.arena,
+            self.table,
+            item.id,
+            item.offset,
+            true,
+            None,
+            &mut out,
+        );
+        out
+    }
+
+    #[inline]
+    fn field_in(children: &[VItem], name: &str) -> Option<VItem> {
+        children.iter().copied().find(|c| c.field == Some(name))
+    }
+
+    #[inline]
+    fn field_of(&self, item: VItem, name: &str) -> Option<VItem> {
+        let kids = self.children_of(item);
+        Self::field_in(&kids, name)
+    }
+
+    #[inline]
+    fn text(&self, item: VItem) -> &str {
+        self.source.get(item.start..item.end).unwrap_or("")
     }
 
     /// 压掉空白、截断到上限（在字符边界上）。
@@ -270,27 +421,33 @@ impl Walker<'_> {
         out
     }
 
-    fn line(&self, at: usize) -> u32 {
+    #[inline]
+    fn line(&mut self, at: usize) -> u32 {
+        self.ensure_lines();
         self.lines.partition_point(|&s| s <= at) as u32
     }
 
     /// 透明层（预处理条件、`extern "C"`）展开成它的子节点。
-    fn flatten(&self, id: usize, depth: u32, out: &mut Vec<usize>) {
-        for &c in &self.nodes.n[id].children {
-            let c = c as usize;
-            if matches!(rule(self.lang, self.nodes.n[c].kind), Rule::Flat) && depth < MAX_DEPTH {
-                self.flatten(c, depth + 1, out);
-            } else {
-                out.push(c);
+    fn flatten_item(&self, item: VItem, depth: u32, out: &mut Vec<VItem>) {
+        if matches!(rule(self.lang, item.kind), Rule::Flat) && depth < MAX_DEPTH {
+            for c in self.children_of(item) {
+                self.flatten_item(c, depth + 1, out);
             }
+        } else {
+            out.push(item);
+        }
+    }
+
+    fn flatten_children(&self, parent: VItem, depth: u32, out: &mut Vec<VItem>) {
+        for c in self.children_of(parent) {
+            self.flatten_item(c, depth, out);
         }
     }
 
     /// 符号所在分段的起点：所在行的行首，再往前包含紧贴着的注释和属性（中间没有空行）。
-    fn anchor_start(&self, elements: &[usize], i: usize) -> usize {
-        let mut line = self.line(self.nodes.n[elements[i]].start);
-        for &e in elements[..i].iter().rev() {
-            let n = &self.nodes.n[e];
+    fn anchor_start(&mut self, elements: &[VItem], i: usize) -> usize {
+        let mut line = self.line(elements[i].start);
+        for &n in elements[..i].iter().rev() {
             if !is_leading(n.kind) {
                 break;
             }
@@ -304,78 +461,79 @@ impl Walker<'_> {
         self.lines[line.saturating_sub(1) as usize]
     }
 
-    fn name(&self, id: usize) -> String {
+    fn name(&self, item: VItem, kids: &[VItem]) -> String {
         // Verilog 的名字嵌在 header 里，没有 name 字段：取最先出现的标识符
         if self.lang == Lang::Verilog {
-            let mut todo = vec![(id, 0u32)];
+            let mut todo = vec![(item, 0u32)];
             while let Some((at, depth)) = todo.pop() {
-                for &c in self.nodes.n[at].children.iter().rev() {
-                    let c = c as usize;
+                let cs = if at.id == item.id && at.offset == item.offset {
+                    kids.to_vec()
+                } else {
+                    self.children_of(at)
+                };
+                for &c in cs.iter().rev() {
                     if depth < 6
-                        && !matches!(
-                            self.nodes.n[c].kind,
-                            "list_of_port_declarations" | "data_type_or_void"
-                        )
+                        && !matches!(c.kind, "list_of_port_declarations" | "data_type_or_void")
                     {
                         todo.push((c, depth + 1));
                     }
                 }
-                if self.nodes.n[at].kind == "simple_identifier" {
+                if at.kind == "simple_identifier" {
                     return self.clean(self.text(at));
                 }
             }
             return String::new();
         }
         // Rust 的 impl 没有 name，用它实现的类型当名字；C 的函数虽然也有 type 字段，那是返回类型
-        let field = if self.nodes.n[id].kind == "impl_item" {
+        let field = if item.kind == "impl_item" {
             "type"
         } else {
             "name"
         };
-        if let Some(c) = self.nodes.field(id, field) {
+        if let Some(c) = Self::field_in(kids, field) {
             return self.clean(self.text(c));
         }
         // Common Lisp：名字在 defun_header 的 function_name 字段里
-        for c in self.children(id) {
-            if self.nodes.n[c].kind == "defun_header"
-                && let Some(n) = self.nodes.field(c, "function_name")
+        for &c in kids {
+            if c.kind == "defun_header"
+                && let Some(n) = self.field_of(c, "function_name")
             {
                 return self.clean(self.text(n));
             }
         }
         // C 系函数：名字藏在 declarator 链的最里面
-        let mut at = id;
-        for _ in 0..16 {
-            let next = self.nodes.field(at, "declarator").or_else(|| {
-                self.nodes.n[at]
-                    .children
-                    .iter()
-                    .map(|&c| c as usize)
-                    .find(|&c| {
-                        let k = self.nodes.n[c].kind;
-                        k.ends_with("declarator")
-                            || is_identifier(k)
-                            || matches!(
-                                k,
-                                "signature"
-                                    | "type_head"
-                                    | "call_expression"
-                                    | "where_expression"
-                                    | "typed_expression"
-                                    | "type_name"
-                                    | "function_clause"
-                                    | "function_command"
-                                    | "macro_command"
-                                    | "argument_list"
-                                    | "argument"
-                                    | "parametrized_type_expression"
-                            )
-                    })
+        let mut at_kids: Vec<VItem>;
+        let mut cur_kids = kids;
+        for step in 0..16 {
+            let next = Self::field_in(cur_kids, "declarator").or_else(|| {
+                cur_kids.iter().copied().find(|c| {
+                    let k = c.kind;
+                    k.ends_with("declarator")
+                        || is_identifier(k)
+                        || matches!(
+                            k,
+                            "signature"
+                                | "type_head"
+                                | "call_expression"
+                                | "where_expression"
+                                | "typed_expression"
+                                | "type_name"
+                                | "function_clause"
+                                | "function_command"
+                                | "macro_command"
+                                | "argument_list"
+                                | "argument"
+                                | "parametrized_type_expression"
+                        )
+                })
             });
             match next {
-                Some(c) if is_identifier(self.nodes.n[c].kind) => return self.clean(self.text(c)),
-                Some(c) => at = c,
-                None => break,
+                Some(c) if is_identifier(c.kind) => return self.clean(self.text(c)),
+                Some(c) if step + 1 < 16 => {
+                    at_kids = self.children_of(c);
+                    cur_kids = &at_kids;
+                }
+                _ => break,
             }
         }
         String::new()
@@ -386,7 +544,7 @@ impl Walker<'_> {
         kind: SymbolKind,
         label: &str,
         name: String,
-        id: usize,
+        item: VItem,
         depth: u32,
         first: &mut Option<String>,
     ) {
@@ -400,7 +558,7 @@ impl Walker<'_> {
                 format!("{label} {name}")
             });
         }
-        let (s, e) = (self.nodes.n[id].start, self.nodes.n[id].end);
+        let (s, e) = (item.start, item.end);
         let (start_line, end_line) = (self.line(s), self.line(e.saturating_sub(1).max(s)));
         self.out.symbols.push(Symbol {
             kind,
@@ -411,26 +569,18 @@ impl Walker<'_> {
         });
     }
 
-    fn import(&mut self, id: usize) {
+    fn import(&mut self, item: VItem) {
         if self.out.imports.len() < MAX_IMPORTS {
-            let t = self.clean(self.text(id));
+            let t = self.clean(self.text(item));
             self.out.imports.push(t);
         }
     }
 
-    fn children(&self, id: usize) -> Vec<usize> {
-        self.nodes.n[id]
-            .children
-            .iter()
-            .map(|&c| c as usize)
-            .collect()
-    }
-
     /// 顶层只有一个作用域容器（命名空间、`mod`），其余元素都不产生符号时，返回它的下标。
-    fn single_scope(&self, elements: &[usize]) -> Option<usize> {
+    fn single_scope(&self, elements: &[VItem]) -> Option<usize> {
         let mut found = None;
         for (i, &e) in elements.iter().enumerate() {
-            match rule(self.lang, self.nodes.n[e].kind) {
+            match rule(self.lang, e.kind) {
                 Rule::Sym(_, _, Cont::Scope) if found.is_none() => found = Some(i),
                 Rule::Skip | Rule::Import => {}
                 _ => return None,
@@ -441,16 +591,17 @@ impl Walker<'_> {
 
     /// 往作用域容器里切一层：容器自己记一个符号，分段锚点落在它的直接成员上。
     /// 成员里一个符号都没有时撤销并返回假，由调用方按普通符号处理。
-    fn scope_inner(&mut self, id: usize, anchors: &mut Vec<(usize, usize, String)>) -> bool {
-        let Rule::Sym(k, label, _) = rule(self.lang, self.nodes.n[id].kind) else {
+    fn scope_inner(&mut self, item: VItem, anchors: &mut Vec<(usize, usize, String)>) -> bool {
+        let Rule::Sym(k, label, _) = rule(self.lang, item.kind) else {
             return false;
         };
+        let kids = self.children_of(item);
         let base = self.out.symbols.len();
-        let name = self.name(id);
-        self.push(k, label, name, id, 0, &mut None);
-        let body = self.nodes.field(id, "body").unwrap_or(id);
+        let name = self.name(item, &kids);
+        self.push(k, label, name, item, 0, &mut None);
+        let body = Self::field_in(&kids, "body").unwrap_or(item);
         let mut inner = Vec::new();
-        self.flatten(body, 1, &mut inner);
+        self.flatten_children(body, 1, &mut inner);
         let mut found = Vec::new();
         for (j, &e) in inner.iter().enumerate() {
             let before = self.out.symbols.len();
@@ -459,7 +610,7 @@ impl Walker<'_> {
             if self.out.symbols.len() > before
                 && let Some(title) = first
             {
-                found.push((self.anchor_start(&inner, j), self.nodes.n[e].end, title));
+                found.push((self.anchor_start(&inner, j), e.end, title));
             }
         }
         if found.is_empty() {
@@ -473,7 +624,7 @@ impl Walker<'_> {
     /// `budget`：还能穿过几层不认识的节点（容器的 body）。顶层为 0，不往普通语句里找符号。
     fn walk(
         &mut self,
-        id: usize,
+        item: VItem,
         in_type: bool,
         budget: u32,
         depth: u32,
@@ -482,15 +633,16 @@ impl Walker<'_> {
         if depth >= MAX_DEPTH {
             return;
         }
-        let kind = self.nodes.n[id].kind;
+        let kind = item.kind;
         match rule(self.lang, kind) {
             Rule::Sym(k, label, cont) => {
+                let kids = self.children_of(item);
                 let needs_body = self.lang.is_c_family()
                     && matches!(
                         kind,
                         "struct_specifier" | "class_specifier" | "enum_specifier"
                     );
-                if needs_body && self.nodes.field(id, "body").is_none() {
+                if needs_body && Self::field_in(&kids, "body").is_none() {
                     return;
                 }
                 let (k, label) = if k == SymbolKind::Function && in_type {
@@ -498,24 +650,24 @@ impl Walker<'_> {
                 } else {
                     (k, label)
                 };
-                let name = self.name(id);
-                self.push(k, label, name, id, depth, first);
+                let name = self.name(item, &kids);
+                self.push(k, label, name, item, depth, first);
                 if !matches!(cont, Cont::No) {
-                    for c in self.children(id) {
+                    for c in kids {
                         self.walk(c, matches!(cont, Cont::Type), 1, depth + 1, first);
                     }
                 }
             }
             Rule::Wrap | Rule::Flat => {
-                for c in self.children(id) {
+                for c in self.children_of(item) {
                     self.walk(c, in_type, budget, depth + 1, first);
                 }
             }
-            Rule::Import => self.import(id),
-            Rule::Special(sp) => self.special(sp, id, depth, first),
+            Rule::Import => self.import(item),
+            Rule::Special(sp) => self.special(sp, item, depth, first),
             Rule::Skip => {
                 if budget > 0 {
-                    for c in self.children(id) {
+                    for c in self.children_of(item) {
                         self.walk(c, in_type, budget - 1, depth + 1, first);
                     }
                 }
@@ -523,107 +675,104 @@ impl Walker<'_> {
         }
     }
 
-    fn special(&mut self, sp: Sp, id: usize, depth: u32, first: &mut Option<String>) {
+    fn special(&mut self, sp: Sp, item: VItem, depth: u32, first: &mut Option<String>) {
         match sp {
-            Sp::GoImport => self.go_imports(id, 0),
-            Sp::ExCall => self.ex_call(id, depth, first),
+            Sp::GoImport => self.go_imports(item, 0),
+            Sp::ExCall => self.ex_call(item, depth, first),
             Sp::RAssign => {
                 // `name <- function(...) ...`
-                let lhs = self.nodes.field(id, "lhs");
-                let rhs = self.nodes.field(id, "rhs");
+                let kids = self.children_of(item);
+                let lhs = Self::field_in(&kids, "lhs");
+                let rhs = Self::field_in(&kids, "rhs");
                 if let (Some(l), Some(r)) = (lhs, rhs)
-                    && self.nodes.n[r].kind == "function_definition"
-                    && self.nodes.n[l].kind == "identifier"
+                    && r.kind == "function_definition"
+                    && l.kind == "identifier"
                 {
                     let name = self.clean(self.text(l));
-                    self.push(SymbolKind::Function, "function", name, id, depth, first);
+                    self.push(SymbolKind::Function, "function", name, item, depth, first);
                 }
             }
             Sp::GoType => {
-                for c in self.children(id) {
-                    if !matches!(self.nodes.n[c].kind, "type_spec" | "type_alias") {
+                for c in self.children_of(item) {
+                    if !matches!(c.kind, "type_spec" | "type_alias") {
                         continue;
                     }
-                    let shape = self.nodes.field(c, "type").map(|t| self.nodes.n[t].kind);
+                    let ckids = self.children_of(c);
+                    let shape = Self::field_in(&ckids, "type").map(|t| t.kind);
                     let (k, label) = match shape {
                         Some("struct_type") => (SymbolKind::Struct, "struct"),
                         Some("interface_type") => (SymbolKind::Interface, "interface"),
                         _ => (SymbolKind::Type, "type"),
                     };
-                    let name = self.name(c);
+                    let name = self.name(c, &ckids);
                     self.push(k, label, name, c, depth, first);
                 }
             }
             Sp::JsVar => {
-                for c in self.children(id) {
-                    if self.nodes.n[c].kind != "variable_declarator" {
+                for c in self.children_of(item) {
+                    if c.kind != "variable_declarator" {
                         continue;
                     }
-                    let (k, label) =
-                        match self.nodes.field(c, "value").map(|v| self.nodes.n[v].kind) {
-                            Some(
-                                "arrow_function"
-                                | "function_expression"
-                                | "function"
-                                | "generator_function",
-                            ) => (SymbolKind::Function, "function"),
-                            Some("class") => (SymbolKind::Class, "class"),
-                            _ => continue,
-                        };
-                    let name = self.name(c);
+                    let ckids = self.children_of(c);
+                    let (k, label) = match Self::field_in(&ckids, "value").map(|v| v.kind) {
+                        Some(
+                            "arrow_function"
+                            | "function_expression"
+                            | "function"
+                            | "generator_function",
+                        ) => (SymbolKind::Function, "function"),
+                        Some("class") => (SymbolKind::Class, "class"),
+                        _ => continue,
+                    };
+                    let name = self.name(c, &ckids);
                     self.push(k, label, name, c, depth, first);
                 }
             }
             Sp::CDecl => {
                 // `typedef struct {...} X;`、`struct X {...} y;`：只有带定义体的才算符号
-                let Some(t) = self.nodes.field(id, "type") else {
+                let kids = self.children_of(item);
+                let Some(t) = Self::field_in(&kids, "type") else {
                     return;
                 };
-                let (k, label) = match self.nodes.n[t].kind {
+                let (k, label) = match t.kind {
                     "struct_specifier" => (SymbolKind::Struct, "struct"),
                     "class_specifier" => (SymbolKind::Class, "class"),
                     "enum_specifier" => (SymbolKind::Enum, "enum"),
                     _ => return,
                 };
-                if self.nodes.field(t, "body").is_none() {
+                let tkids = self.children_of(t);
+                if Self::field_in(&tkids, "body").is_none() {
                     return;
                 }
-                let mut name = self
-                    .nodes
-                    .field(t, "name")
+                let mut name = Self::field_in(&tkids, "name")
                     .map_or(String::new(), |c| self.clean(self.text(c)));
                 if name.is_empty() {
-                    name = self
-                        .nodes
-                        .field(id, "declarator")
+                    name = Self::field_in(&kids, "declarator")
                         .map_or(String::new(), |c| self.clean(self.text(c)));
                 }
-                self.push(k, label, name, id, depth, first);
+                self.push(k, label, name, item, depth, first);
             }
         }
     }
 
     /// Elixir 里一切都是 `call`：按目标标识符判断是 `def*`、`defmodule` 还是导入。
-    fn ex_call(&mut self, id: usize, depth: u32, first: &mut Option<String>) {
-        let Some(t) = self.nodes.field(id, "target") else {
+    fn ex_call(&mut self, item: VItem, depth: u32, first: &mut Option<String>) {
+        let kids = self.children_of(item);
+        let Some(t) = Self::field_in(&kids, "target") else {
             return;
         };
-        if self.nodes.n[t].kind != "identifier" {
+        if t.kind != "identifier" {
             return;
         }
         let word = self.text(t).to_string();
-        let kids = self.children(id);
-        let args = kids
-            .iter()
-            .copied()
-            .find(|&c| self.nodes.n[c].kind == "arguments");
+        let args = kids.iter().copied().find(|c| c.kind == "arguments");
         let first_arg = args.and_then(|a| {
-            self.children(a)
+            self.children_of(a)
                 .into_iter()
-                .find(|&c| self.nodes.n[c].kind != "comment")
+                .find(|c| c.kind != "comment")
         });
         let (kind, label, container) = match word.as_str() {
-            "import" | "alias" | "use" | "require" => return self.import(id),
+            "import" | "alias" | "use" | "require" => return self.import(item),
             "defmodule" => (SymbolKind::Module, "module", true),
             "defprotocol" => (SymbolKind::Interface, "protocol", true),
             "defimpl" => (SymbolKind::Module, "impl", true),
@@ -640,30 +789,25 @@ impl Walker<'_> {
         let mut at = first_arg;
         for _ in 0..8 {
             match at {
-                Some(a) if self.nodes.n[a].kind == "binary_operator" => {
-                    at = self.nodes.field(a, "left")
-                }
-                Some(a) if self.nodes.n[a].kind == "call" => at = self.nodes.field(a, "target"),
+                Some(a) if a.kind == "binary_operator" => at = self.field_of(a, "left"),
+                Some(a) if a.kind == "call" => at = self.field_of(a, "target"),
                 _ => break,
             }
         }
         let name = at.map(|a| self.clean(self.text(a))).unwrap_or_default();
-        self.push(kind, label, name, id, depth, first);
+        self.push(kind, label, name, item, depth, first);
         if container {
-            for c in kids
-                .into_iter()
-                .filter(|&c| self.nodes.n[c].kind == "do_block")
-            {
-                for d in self.children(c) {
+            for c in kids.into_iter().filter(|c| c.kind == "do_block") {
+                for d in self.children_of(c) {
                     self.walk(d, true, 1, depth + 1, first);
                 }
             }
         }
     }
 
-    fn go_imports(&mut self, id: usize, depth: u32) {
-        for c in self.children(id) {
-            match self.nodes.n[c].kind {
+    fn go_imports(&mut self, item: VItem, depth: u32) {
+        for c in self.children_of(item) {
+            match c.kind {
                 "import_spec" => self.import(c),
                 "import_spec_list" if depth < 2 => self.go_imports(c, depth + 1),
                 _ => {}

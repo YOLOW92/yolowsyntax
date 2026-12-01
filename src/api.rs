@@ -40,7 +40,7 @@ fn degraded_tree(lang: &Language, input_len: usize) -> ParseTree {
         rows: 0,
     };
     let root = arena.new_leaf(lang, SYM_ERROR, Len::default(), size);
-    arena.n_mut(root).error_cost = 1;
+    arena.set_error_cost(root, 1);
     ParseTree {
         arena,
         root,
@@ -90,8 +90,9 @@ struct Frame {
 }
 
 impl ParseTree {
+    #[inline]
     pub fn has_error(&self) -> bool {
-        self.arena.n(self.root).cost() > 0
+        self.arena.cost(self.root) > 0
     }
 
     /// 官方 `ts_subtree__write_to_string` 的遍历：对每个可见节点发出 Open/Close。
@@ -132,14 +133,14 @@ impl ParseTree {
                         missing: node.missing(),
                         error: node.is_error(),
                         unexpected: if node.is_error()
-                            && node.child_count == 0
+                            && node.child_count() == 0
                             && node.size.bytes > 0
                         {
                             node.lchar()
                         } else {
                             0
                         },
-                        has_children: node.child_count > 0,
+                        has_children: node.child_count() > 0,
                     }));
                 }
                 let fr = &mut stack[top];
@@ -148,7 +149,7 @@ impl ParseTree {
                 fr.next_offset = fr.offset;
             }
             let fr_visible = stack[top].visible;
-            if stack[top].child_index < node.child_count as usize {
+            if stack[top].child_index < node.child_count() as usize {
                 let ci = stack[top].child_index;
                 let child = a.children(id)[ci];
                 let cn = a.n(child);

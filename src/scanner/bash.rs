@@ -51,6 +51,7 @@ pub struct Bash {
     ext_was_in_double_quote: bool,
     ext_saw_outside_quote: bool,
     heredocs: Vec<Heredoc>,
+    pub(super) mutated: bool,
 }
 
 enum St {
@@ -133,11 +134,12 @@ fn bare_dollar(lx: &mut ScanLexer) -> bool {
     false
 }
 
-fn heredoc_start(h: &mut Heredoc, lx: &mut ScanLexer) -> bool {
+fn heredoc_start(h: &mut Heredoc, lx: &mut ScanLexer, mutated: &mut bool) -> bool {
     while ws(lx.lookahead()) {
         lx.skip();
     }
     lx.set_result(HEREDOC_START as u16);
+    *mutated = true;
     h.is_raw = matches!(lx.lookahead(), '\'' | '"' | '\\');
     let found = advance_word(lx, &mut h.delimiter);
     if !found {
@@ -198,6 +200,7 @@ impl Bash {
                     if did_advance {
                         lx.mark_end();
                         lx.set_result(middle as u16);
+                        self.mutated = true;
                         self.heredocs[last].started = true;
                         lx.next();
                         if alpha(lx.lookahead()) || lx.lookahead() == '{' || lx.lookahead() == '(' {
@@ -317,12 +320,14 @@ impl Scanner for Bash {
             let n = u32::from_le_bytes([d[p + 3], d[p + 4], d[p + 5], d[p + 6]]) as usize;
             p += 7;
             let n = n.min(d.len() - p);
-            h.delimiter = d[p..p + n].to_vec();
+            h.delimiter.clear();
+            h.delimiter.extend_from_slice(&d[p..p + n]);
             p += n;
         }
     }
 
     fn scan(&mut self, lx: &mut ScanLexer, v: &[bool]) -> bool {
+        self.mutated = false;
         let mut st = match self.front(lx, v) {
             Nx::Ret(b) => return b,
             Nx::Go(s) => s,

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 - 2026-12-01
+
+- **Lift `#![forbid(unsafe_code)]` to `#![deny(unsafe_op_in_unsafe_fn)]` & hardware-adaptive SIMD dispatch (`src/hw.rs`)**: Add runtime-dispatched x86-64 AVX2/SSSE3/SSE2 and AArch64 NEON kernels with bit-identical portable scalar fallbacks, documented `// SAFETY:` invariants on every `unsafe` block, and Linux `PROT_NONE` MMU guard-page zero-overread tests across `0..=257` byte boundaries.
+- **Upgrade [`yolowzstd`](https://crates.io/crates/yolowzstd) to `0.3.1` & recompress all 41 grammar tables**: Recompress all 41 `tables/*.pslg.z` with `yolowzstd 0.3.1` entropy-guided optimal parsing (level 22 + XXH64 checksum), cutting table size by **30.85%** (`6,517,141` -> `4,506,482` bytes / `4.30 MiB`; `.crate` archive `6.28 MiB` -> `3.95 MiB`) with 100% byte-for-byte raw `.pslg` identity.
+- **Formal automata & hardware-coupled lexer overhaul (`src/accel.rs`, `src/lexer.rs`)**:
+  - Moore-factored `LexAccel` with Mealy fused pure-accepting sink opcode (`kind == 3`, `ADVANCE_AND_ACCEPT_SINK`), zero-copy row deduplication (Tarjan & Yao, CACM 1979), Myhill–Nerode ASCII column equivalence compression (Hopcroft 1971 / Dragon Book §3.9.8), and O(segs) `u128` self-loop bitmask extraction.
+  - 2-nibble `vpshufb` / `vqtbl1q_u8` 32B/16B SIMD self-loop scanning (Langdale & Lemire, VLDB 2019) with geometric run-length scalar peeling.
+  - Formal DFS-compiled `KeywordTable` open-addressed hash table (handling state-0 `SKIP` sets cleanly across languages) replacing per-identifier keyword DFA execution.
+- **Elkhound hybrid LR(1)/GLR engine & cache-line memory layout (`src/parser.rs`, `src/stack.rs`, `src/tree.rs`, `src/table.rs`)**:
+  - Elkhound deterministic single-version LR(1) fast path (McPeak & Necula, CC 2004) with `linear_base` in-place `SNode` pop/reuse, whole-loop AVX2 specialization (`run_single_lr1_avx2`, eliminating per-token `vzeroupper` transitions), and batched timeout ticks.
+  - Pack `Node` from `56 B` -> **`32 B`** (exact half-cache-line) via `ColdNode` hot/cold splitting and inline 8-bit `ext_u8` (`0..=253` inline, `254` cold overflow), pack `Link` from `12 B` -> **`8 B`**, and memoize `count_visible_children` (`vc_cache`) to eliminate O(N²) during error recovery.
+  - Zero-copy streaming `Language::from_bytes_runtime` (eliminating temporary `entries`/`state_start` `Vec<u32>` peak allocations), expanded O(1) dense state coverage (up to `768 KiB`), SoA 16-sentinel-padded `SparseEntries` with 16-wide AVX2 / 8-wide SSE2 & NEON search (Schlegel et al., DaMoN 2009), and 64-bit inline `FastAction` encoding.
+- **External scanners & zero-intermediate direct-arena `outline()` (`src/scanner/`, `src/extract.rs`)**:
+  - Replace dynamic `Box<dyn Scanner>` dispatch with concrete `AnyScanner` enum, cached-lookahead `ScanLexer`, 2-cycle bitmask `is_space`/`is_alpha`, `is_stateless()`/`clean_on_false()` state-sync elision, zero-alloc compile-time tag lookup in `html.rs`, and SIMD newline scans in `rust.rs`.
+  - Rewrite `extract.rs` to walk `Arena` directly without allocating an intermediate `Nodes` tree or descending into function bodies, add O(1) `cost() == 0` error pruning, SIMD `find_line_starts`/`find_byte`, and O(1) `Lang::has_outline_rules()` short-circuit for the 9 non-symbol grammars.
+- **Verified parity, speed, and memory**:
+  - Official corpus parity remains **5,875 / 5,875 (100.00%)** across all 41 languages (`0` failed, `22` `:language(...)` skips), and ~64 KiB Bash parity upgrades from `both_err_diff` to `exact(both_err)`.
+  - Speedups vs C `tree-sitter 0.26.13` reach **2.80×–5.46×** on ~64 KiB corpus inputs (up from `1.95×–4.02×`) and **2.71×–7.54×** on standalone real OSS files (up from `2.05×–5.22×`), with post-parse `outline()` overhead reduced to ~`0.0–0.5 ms` and 41-language peak RSS reduced to **`4,104–21,624 KiB`** (down from `3,700–24,948 KiB`; `-2.3 to -4.5 MiB` on `typescript`, `bash`, `cpp`, `csharp`, `kotlin`, `verilog`).
+
 ## 0.1.2 - 2026-11-13
 
 - Wire `Limits.max_versions` into `Parser::reduce` and GLR recovery (default `6`, retaining `MAX_VERSION_COUNT_OVERFLOW = 4`), check oversized inputs and zero budgets before preallocation via `Parser::try_new`, cap initial `Arena` reserve capacity (`32,768` nodes), enforce `kids` arena budget, and drop oversized parser state when returning a tiny `truncated` degraded tree.

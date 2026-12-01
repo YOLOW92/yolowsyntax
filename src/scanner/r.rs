@@ -318,6 +318,7 @@ impl Scanner for R {
             reset(self);
             return;
         }
-        self.scopes = d[7..7 + n].to_vec();
+        self.scopes.clear();
+        self.scopes.extend_from_slice(&d[7..7 + n]);
     }
 }

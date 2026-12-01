@@ -92,16 +92,11 @@ fn process_float(lx: &mut ScanLexer) -> bool {
 
 fn line_doc_content(lx: &mut ScanLexer) -> bool {
     lx.set_result(LINE_DOC_CONTENT as u16);
-    loop {
-        if lx.eof() {
-            return true;
-        }
-        if lx.lookahead() == '\n' {
-            lx.next();
-            return true;
-        }
+    lx.advance_to_newline(false);
+    if !lx.eof() && lx.lookahead() == '\n' {
         lx.next();
     }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq)]

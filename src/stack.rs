@@ -1,4 +1,7 @@
-//! GLR 图结构栈（对应官方 `stack.c`）：多个版本共享栈节点，相同状态的版本可合并。
+//! GLR 图结构栈（对应官方 `stack.c`）+ Elkhound 混合确定性 LR(1) 线性栈快路径（McPeak & Necula, CC 2004）。
+//!
+//! 当活跃版本数为 1 且处于线性无分叉段（`linear_base` 以上）时，归约直接原地弹出顶部 `SNode`，
+//! 零 `Head` 增删、零子树逆序、零死栈节点垃圾；遇 GLR 歧义或错误恢复时 O(1) 无缝无缝切换回完整 GSS。
 
 use crate::table::SYM_ERROR_REPEAT;
 use crate::tree::{Arena, Len, NONE};
@@ -7,11 +10,36 @@ const MAX_LINK_COUNT: usize = 8;
 const MAX_ITERATOR_COUNT: usize = 64;
 pub const ERROR_STATE: u16 = 0;
 
+/// 紧凑 8 字节栈边：`node_pending` 低 31 位存前驱栈节点下标，最高位（bit 31）存 `pending`。
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Link {
-    pub node: u32,
+    node_pending: u32,
     pub tree: u32,
-    pub pending: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<Link>() == 8);
+
+impl Link {
+    #[inline(always)]
+    pub const fn new(node: u32, tree: u32, pending: bool) -> Self {
+        Self {
+            node_pending: (node & 0x7FFF_FFFF) | ((pending as u32) << 31),
+            tree,
+        }
+    }
+    #[inline(always)]
+    pub const fn node(self) -> u32 {
+        self.node_pending & 0x7FFF_FFFF
+    }
+    #[inline(always)]
+    pub const fn pending(self) -> bool {
+        (self.node_pending >> 31) != 0
+    }
+    #[inline(always)]
+    pub fn set_node(&mut self, node: u32) {
+        self.node_pending = (self.node_pending & 0x8000_0000) | (node & 0x7FFF_FFFF);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -70,23 +98,24 @@ pub struct Stack {
     pub extra_links: Vec<[Link; MAX_LINK_COUNT - 1]>,
     pub heads: Vec<Head>,
     base: u32,
+    /// Elkhound 线性栈底界：满足 `heads.len() == 1 && heads[0].status == Active && heads[0].node + 1 == nodes.len()`
+    /// 时，所有下标 `k > linear_base` 的栈节点严格单链 `first.node == k - 1` 且无外部引用，可原地截断回收。
+    pub(crate) linear_base: usize,
     pub(crate) scratch_nodes: Vec<SNode>,
     pub(crate) scratch_extra: Vec<[Link; MAX_LINK_COUNT - 1]>,
     pub(crate) scratch_smap: Vec<u32>,
 }
 
+#[inline(always)]
 fn subtree_node_count(a: &Arena, t: u32) -> u32 {
     let n = a.n(t);
-    let mut c = n.visible_descendants;
-    if n.visible() {
-        c += 1;
-    }
-    if n.sym == SYM_ERROR_REPEAT {
-        c += 1;
-    }
+    let mut c = a.vis_desc(t);
+    c += n.visible() as u32;
+    c += (n.sym == SYM_ERROR_REPEAT) as u32;
     c
 }
 
+#[inline]
 fn equivalent(a: &Arena, l: u32, r: u32) -> bool {
     if l == r {
         return true;
@@ -98,28 +127,25 @@ fn equivalent(a: &Arena, l: u32, r: u32) -> bool {
     if ln.sym != rn.sym {
         return false;
     }
-    if ln.cost() > 0 && rn.cost() > 0 {
+    if a.cost(l) > 0 && a.cost(r) > 0 {
         return true;
     }
     ln.padding.bytes == rn.padding.bytes
         && ln.size.bytes == rn.size.bytes
-        && ln.child_count == rn.child_count
+        && ln.child_count() == rn.child_count()
         && ln.extra() == rn.extra()
 }
 
-const EMPTY_LINK: Link = Link {
-    node: 0,
-    tree: NONE,
-    pending: false,
-};
+const EMPTY_LINK: Link = Link::new(0, NONE, false);
 
 impl Stack {
     pub fn new() -> Stack {
         let mut s = Stack {
-            nodes: Vec::new(),
+            nodes: Vec::with_capacity(64),
             extra_links: Vec::new(),
-            heads: Vec::new(),
+            heads: Vec::with_capacity(8),
             base: 0,
+            linear_base: 0,
             scratch_nodes: Vec::new(),
             scratch_extra: Vec::new(),
             scratch_smap: Vec::new(),
@@ -139,12 +165,12 @@ impl Stack {
         s
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn link_count(&self, node: u32) -> usize {
         self.nodes[node as usize].link_len as usize
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn link_at(&self, node: u32, idx: usize) -> Link {
         let n = &self.nodes[node as usize];
         if idx == 0 {
@@ -154,7 +180,7 @@ impl Stack {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_link(&mut self, node: u32, idx: usize, link: Link) {
         let n = &mut self.nodes[node as usize];
         if idx == 0 {
@@ -166,6 +192,7 @@ impl Stack {
 
     #[inline]
     fn push_node_link(&mut self, node: u32, link: Link) {
+        self.linear_base = usize::MAX;
         let len = self.nodes[node as usize].link_len as usize;
         if len == 0 {
             let n = &mut self.nodes[node as usize];
@@ -212,32 +239,63 @@ impl Stack {
             paused_lookahead: NONE,
             ext: 0,
         });
+        self.linear_base = if self.nodes.len() == 1 && self.base == 0 {
+            0
+        } else {
+            usize::MAX
+        };
     }
 
+    #[inline(always)]
     pub fn version_count(&self) -> usize {
         self.heads.len()
     }
+    #[inline(always)]
     pub fn state(&self, v: usize) -> u16 {
-        self.nodes[self.heads[v].node as usize].state
+        // SAFETY: 调用方保证 `v < heads.len()` 且 `heads[v].node < nodes.len()`。
+        unsafe {
+            let nid = self.heads.get_unchecked(v).node as usize;
+            self.nodes.get_unchecked(nid).state
+        }
     }
+    #[inline(always)]
     pub fn position(&self, v: usize) -> Len {
-        self.nodes[self.heads[v].node as usize].pos
+        // SAFETY: 同 `state`。
+        unsafe {
+            let nid = self.heads.get_unchecked(v).node as usize;
+            self.nodes.get_unchecked(nid).pos
+        }
     }
+    #[inline(always)]
+    pub fn depth(&self, v: usize) -> u32 {
+        // SAFETY: 同 `state`。
+        unsafe {
+            let nid = self.heads.get_unchecked(v).node as usize;
+            self.nodes.get_unchecked(nid).depth
+        }
+    }
+    #[inline(always)]
     pub fn is_active(&self, v: usize) -> bool {
         self.heads[v].status == Status::Active
     }
+    #[inline(always)]
     pub fn is_halted(&self, v: usize) -> bool {
         self.heads[v].status == Status::Halted
     }
+    #[inline(always)]
     pub fn is_paused(&self, v: usize) -> bool {
         self.heads[v].status == Status::Paused
     }
+    #[inline(always)]
     pub fn halt(&mut self, v: usize) {
+        self.linear_base = usize::MAX;
         self.heads[v].status = Status::Halted;
     }
+    #[inline(always)]
     pub fn dynamic_precedence(&self, v: usize) -> i32 {
         self.nodes[self.heads[v].node as usize].dprec
     }
+    #[inline]
     pub fn halted_count(&self) -> usize {
         self.heads
             .iter()
@@ -266,18 +324,25 @@ impl Stack {
         nc - h.node_count_at_last_error
     }
 
+    #[inline]
     pub fn push(&mut self, a: &Arena, v: usize, tree: u32, pending: bool, state: u16) {
         let prev = self.heads[v].node;
-        let p = &self.nodes[prev as usize];
+        let prev_us = prev as usize;
+        let new_id = self.nodes.len();
+        if self.heads.len() == 1 && v == 0 && self.heads[0].status == Status::Active {
+            if prev_us + 1 != new_id || self.linear_base > prev_us {
+                self.linear_base = new_id;
+            }
+        } else {
+            self.linear_base = usize::MAX;
+        }
+        // SAFETY: `prev_us < self.nodes.len()`。
+        let p = unsafe { *self.nodes.get_unchecked(prev_us) };
         let mut n = SNode {
             state,
             link_len: 1,
             pos: p.pos,
-            first: Link {
-                node: prev,
-                tree,
-                pending,
-            },
+            first: Link::new(prev, tree, pending),
             extra_links: NONE,
             error_cost: p.error_cost,
             node_count: p.node_count,
@@ -285,29 +350,85 @@ impl Stack {
             depth: p.depth + 1,
         };
         if tree != NONE {
-            let t = a.n(tree);
-            n.error_cost = n.error_cost.wrapping_add(t.cost());
+            let t = *a.n(tree);
             n.pos = n.pos.add(t.total());
-            n.node_count += subtree_node_count(a, tree);
-            n.dprec += t.dprec;
-            if t.ext != NONE {
-                self.heads[v].ext = t.ext;
+            let ext_u8 = t.ext_inline();
+            if !t.has_cold() {
+                n.node_count += t.inline_vis() + t.visible() as u32;
+                if ext_u8 < crate::tree::EXT_COLD_U8 {
+                    self.heads[v].ext = ext_u8 as u32;
+                }
+            } else {
+                n.error_cost = n.error_cost.wrapping_add(a.cost(tree));
+                n.node_count += subtree_node_count(a, tree);
+                n.dprec += a.dprec(tree);
+                let te = a.ext_id(tree);
+                if te != NONE {
+                    self.heads[v].ext = te;
+                }
             }
         }
         self.nodes.push(n);
-        let id = (self.nodes.len() - 1) as u32;
+        let id = new_id as u32;
         let h = &mut self.heads[v];
         h.node = id;
         if tree == NONE {
-            h.node_count_at_last_error = self.nodes[id as usize].node_count;
+            h.node_count_at_last_error = n.node_count;
         }
+    }
+
+    /// Elkhound 确定性单版本原地弹出快路径：
+    ///
+    /// 若当前处于单版本线性区且弹出 `count` 个非 extra 符号不越过 `linear_base`，
+    /// 则直接将弹出子树按**正序（左到右）**写入 `trees` 并截断 `self.nodes` 原地回收，
+    /// 无需创建临时 `Head`、无需逆序、无需重排版本号。若越过 `linear_base` 则无副作用返回 `false`。
+    #[inline]
+    pub fn reduce_linear_pop(&mut self, a: &Arena, count: u32, trees: &mut Vec<u32>) -> bool {
+        let len = self.nodes.len();
+        if self.heads.len() != 1
+            || self.heads[0].status != Status::Active
+            || self.linear_base >= len
+            || self.heads[0].node as usize + 1 != len
+        {
+            return false;
+        }
+        let mut idx = len - 1;
+        let mut c = 0u32;
+        while c < count {
+            if idx <= self.linear_base {
+                return false;
+            }
+            // SAFETY: `self.linear_base < idx < len`，线性不变量保证 `link_len == 1` 且 `first.node() == idx - 1`。
+            let l = unsafe { self.nodes.get_unchecked(idx).first };
+            if l.tree != NONE {
+                if !a.n(l.tree).extra() {
+                    c += 1;
+                }
+            } else {
+                c += 1;
+            }
+            idx -= 1;
+        }
+        trees.clear();
+        for k in (idx + 1)..len {
+            // SAFETY: `k < len`。
+            let t = unsafe { self.nodes.get_unchecked(k).first.tree };
+            if t != NONE {
+                trees.push(t);
+            }
+        }
+        self.nodes.truncate(idx + 1);
+        self.heads[0].node = idx as u32;
+        true
     }
 
     /// 官方 `stack_node_add_link`（改成工作表迭代，避免深递归）。
     fn add_link(&mut self, a: &Arena, target: u32, link: Link) {
+        self.linear_base = usize::MAX;
         let mut work = vec![(target, link)];
         while let Some((me, link)) = work.pop() {
-            if link.node == me {
+            let link_node = link.node();
+            if link_node == me {
                 continue;
             }
             let mut handled = false;
@@ -315,33 +436,34 @@ impl Stack {
             for i in 0..lcnt {
                 let ex = self.link_at(me, i);
                 if equivalent(a, ex.tree, link.tree) {
-                    if ex.node == link.node {
+                    let ex_node = ex.node();
+                    if ex_node == link_node {
                         if link.tree != NONE
                             && ex.tree != NONE
-                            && a.n(link.tree).dprec > a.n(ex.tree).dprec
+                            && a.dprec(link.tree) > a.dprec(ex.tree)
                         {
                             self.set_link(me, i, link);
-                            let d = self.nodes[link.node as usize].dprec + a.n(link.tree).dprec;
+                            let d = self.nodes[link_node as usize].dprec + a.dprec(link.tree);
                             self.nodes[me as usize].dprec = d;
                         }
                         handled = true;
                         break;
                     }
                     let (en, ln) = (
-                        &self.nodes[ex.node as usize],
-                        &self.nodes[link.node as usize],
+                        &self.nodes[ex_node as usize],
+                        &self.nodes[link_node as usize],
                     );
                     if en.state == ln.state
                         && en.pos.bytes == ln.pos.bytes
                         && en.error_cost == ln.error_cost
                     {
                         let mut dp = ln.dprec;
-                        let (sub, slen) = self.copy_links(link.node);
+                        let (sub, slen) = self.copy_links(link_node);
                         if link.tree != NONE {
-                            dp += a.n(link.tree).dprec;
+                            dp += a.dprec(link.tree);
                         }
                         for l in &sub[..slen] {
-                            work.push((ex.node, *l));
+                            work.push((ex_node, *l));
                         }
                         if dp > self.nodes[me as usize].dprec {
                             self.nodes[me as usize].dprec = dp;
@@ -354,11 +476,11 @@ impl Stack {
             if handled || self.link_count(me) == MAX_LINK_COUNT {
                 continue;
             }
-            let mut nc = self.nodes[link.node as usize].node_count;
-            let mut dp = self.nodes[link.node as usize].dprec;
+            let mut nc = self.nodes[link_node as usize].node_count;
+            let mut dp = self.nodes[link_node as usize].dprec;
             if link.tree != NONE {
                 nc += subtree_node_count(a, link.tree);
-                dp += a.n(link.tree).dprec;
+                dp += a.dprec(link.tree);
             }
             self.push_node_link(me, link);
             let m = &mut self.nodes[me as usize];
@@ -386,6 +508,7 @@ impl Stack {
         if !self.can_merge(v1, v2) {
             return false;
         }
+        self.linear_base = usize::MAX;
         let (n1, n2) = (self.heads[v1].node, self.heads[v2].node);
         let (links, len) = self.copy_links(n2);
         for &l in &links[..len] {
@@ -399,6 +522,7 @@ impl Stack {
     }
 
     pub fn remove_version(&mut self, v: usize) {
+        self.linear_base = usize::MAX;
         self.heads.remove(v);
     }
 
@@ -406,6 +530,7 @@ impl Stack {
         if v1 == v2 {
             return;
         }
+        self.linear_base = usize::MAX;
         let mut src = self.heads.remove(v1);
         if self.heads[v2].summary.is_some() && src.summary.is_none() {
             src.summary = self.heads[v2].summary.take();
@@ -414,10 +539,12 @@ impl Stack {
     }
 
     pub fn swap_versions(&mut self, v1: usize, v2: usize) {
+        self.linear_base = usize::MAX;
         self.heads.swap(v1, v2);
     }
 
     pub fn copy_version(&mut self, v: usize) -> usize {
+        self.linear_base = usize::MAX;
         let mut h = self.heads[v].clone();
         h.summary = None;
         self.heads.push(h);
@@ -425,6 +552,7 @@ impl Stack {
     }
 
     pub fn pause(&mut self, v: usize, lookahead: u32) {
+        self.linear_base = usize::MAX;
         let nc = self.nodes[self.heads[v].node as usize].node_count;
         let h = &mut self.heads[v];
         h.status = Status::Paused;
@@ -433,6 +561,7 @@ impl Stack {
     }
 
     pub fn resume(&mut self, v: usize) -> u32 {
+        self.linear_base = usize::MAX;
         let h = &mut self.heads[v];
         h.status = Status::Active;
         std::mem::replace(&mut h.paused_lookahead, NONE)
@@ -451,8 +580,8 @@ impl Stack {
                 let t = a.n(l.tree);
                 if t.total().bytes > 0 {
                     return true;
-                } else if n.node_count > h.node_count_at_last_error && t.cost() == 0 {
-                    node = l.node;
+                } else if n.node_count > h.node_count_at_last_error && a.cost(l.tree) == 0 {
+                    node = l.node();
                     continue;
                 }
             }
@@ -518,14 +647,14 @@ impl Stack {
                         idx = its.len() - 1;
                     }
                     let it = &mut its[idx];
-                    it.node = link.node;
+                    it.node = link.node();
                     if link.tree != NONE {
                         if include {
                             it.trees.push(link.tree);
                         }
                         if !a.n(link.tree).extra() {
                             it.count += 1;
-                            if !link.pending {
+                            if !link.pending() {
                                 it.pending = false;
                             }
                         }
@@ -541,6 +670,7 @@ impl Stack {
     }
 
     fn add_slice(&mut self, original: usize, node: u32, trees: Vec<u32>, slices: &mut Vec<Slice>) {
+        self.linear_base = usize::MAX;
         for i in (0..slices.len()).rev() {
             let v = slices[i].version;
             if self.heads[v].node == node {
@@ -581,7 +711,7 @@ impl Stack {
                 return None;
             }
             let l = n.first;
-            node_id = l.node;
+            node_id = l.node();
             if l.tree != NONE {
                 trees.push(l.tree);
                 if !a.n(l.tree).extra() {
@@ -592,6 +722,7 @@ impl Stack {
             }
         }
         trees.reverse();
+        self.linear_base = usize::MAX;
         let o = &self.heads[v];
         self.heads.push(Head {
             node: node_id,
