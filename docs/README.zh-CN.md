@@ -20,7 +20,7 @@
 ## 一览
 
 - **零 C 工具链，硬件自适应纯 Rust**：无需 `cc`、`bindgen` 或 C FFI；采用 `#![deny(unsafe_op_in_unsafe_fn)]`，运行时动态分发 x86-64 AVX2/SSSE3/SSE2 与 AArch64 NEON 内核并提供位一致标量回退，附 Linux `PROT_NONE` MMU 护卫页零越界读测试（MSRV `1.89+`，已在 Linux x86-64、Windows x86-64 与 macOS AArch64 验证编译）。
-- **41 种内嵌语言，按需 Zstd 懒解压**：内置经 `yolowzstd 0.3.1` Level-22 压缩的 `.pslg.z` 语法表（41 门语言合计 `4.30 MiB`，`.crate` 包 `3.95 MiB`）及对应外部扫描器的纯 Rust 移植，面向一次性（`&[u8]`）解析；只有实际调用到的语言才会通过 `OnceLock` 零拷贝流式加载并缓存（冷加载 `0.074–12.193 ms`）。
+- **41 种内嵌语言，按需 Zstd 懒解压**：内置经 `yolowzstd 0.3.1` Level-22 压缩的 `.pslg.z` 语法表（41 门语言合计 `4.30 MiB`，`.crate` 包 `3.95 MiB`）及对应外部扫描器的纯 Rust 移植，面向一次性（`&[u8]`）解析；只有实际调用到的语言才会通过 `OnceLock` 零拷贝流式加载并缓存（冷加载 `0.065–12.498 ms`）。
 - **定位与边界**：支持的是这 **41 门内嵌语法** 的离线转换表与移植扫描器，不等同于完整兼容 C 版 `tree-sitter` 全部 API，不支持动态加载任意第三方 C `parser.c` / 外部扫描器、Query 查询语言或增量编辑重解析（`tree.edit`）。
 - **官方 Corpus 5,875 / 5,875（100.00%）活跃用例全通过**：覆盖 41 门固定版本上游 `test/corpus` 的 `5,875` 条活跃用例全部通过（`0` 失败；含 `5,844` 条 S 表达式精确匹配与 `31` 条 `:error` 错误树校验）；`22` 条因多方言共享测试集里的 `:language(...)` 不匹配而跳过（`typescript` 1、`tsx` 1、`php` 2、`ocaml` 18），另跑测器也会跳过 `:skip`、`:cst` 与非当前平台 `:platform(...)` 用例（当前 41 套中均为 `0` 条）。
 - **直扫 Arena 代码大纲提取（`outline`）**：对 32 门带符号定义规则的语言直接遍历解析 Arena（不构造中间树、不深入函数体）提取 `symbols`、`imports` 与无损拼接的 `sections`；其余 9 门标记/配置语法仍可通过 `api::parse()` 解析语法树，但 `outline()` 会在 O(1) 短路直接返回 `None`。
@@ -68,35 +68,35 @@ yolowsyntax = { version = "0.2", features = ["tools"] }
 
 ## 评测摘要
 
-在 **Intel Core i7-10700**（`taskset -c 4` 绑核，AVX2）、**Linux 7.0.0-43-generic x86-64**、**`rustc 1.99.0`**（`--release`, `lto = "fat"`, `codegen-units = 1`）环境下，对比 **`tree-sitter 0.26.13`** 与官方 C 语法 crate（25 轮交替运行取中位数，并检验 `has_error()` 与 S 表达式等价性；RSS `4,104–21,624 KiB` 与 41 语言完整表格见 [`benchmarks/README.md`](../benchmarks/README.md)）。
+在 **Intel Core i7-10700**（`taskset -c 4` 绑核，AVX2）、**Linux 7.0.0-44-generic x86-64**、**`rustc 1.99.0`**（`--release`, `lto = "fat"`, `codegen-units = 1`, `yolowsyntax 0.2.1`）环境下，对比 **`tree-sitter 0.26.13`** 与官方 C 语法 crate（25 轮交替运行取中位数，并检验 `has_error()` 与 S 表达式等价性；RSS `3,744–21,656 KiB` 与 41 语言完整表格见 [`benchmarks/README.md`](../benchmarks/README.md)）。
 
 ### ~64 KiB Corpus 拼接基准（历史可比基线，特定硬件与合成负载）
 
-下列 **2.80×–5.46×** 加速比测自上述硬件与配置下的 ~64 KiB 官方 `test/corpus` 片段拼接输入，不代表所有真实代码场景的普遍比例：
+下列 **2.73×–5.25×** 加速比测自上述硬件与配置下的 ~64 KiB 官方 `test/corpus` 片段拼接输入，不代表所有真实代码场景的普遍比例：
 
 | 语言 | 活跃 Corpus 通过率 | `yolowsyntax` 解析 (ms ↓) | C `tree-sitter` 解析 (ms ↓) | `yolowsyntax` `outline` (ms ↓) | 速度比 (`ts / yolow` ↑) | 等价性 / `outline` |
 |---|---:|---:|---:|---:|---:|---|
-| C | **85 / 85 (100%)** | **3.856** | 21.048 | 4.293 | **5.46×** | `exact` / `some(361)` |
-| Go | **67 / 67 (100%)** | **3.808** | 11.136 | 4.343 | **2.92×** | `exact(both_err)` / `some(724)` |
-| Java | **108 / 108 (100%)** | **2.765** | 9.141 | 3.191 | **3.31×** | `exact` / `some(615)` |
-| Python | **117 / 117 (100%)** | **4.881** | 15.624 | 5.271 | **3.20×** | `both_err_diff` / `some(255)` |
-| JavaScript | **116 / 116 (100%)** | **4.626** | 13.738 | 5.062 | **2.97×** | `exact(both_err)` / `some(253)` |
-| TypeScript | **111 / 111 (100%)** | **4.252** | 11.893 | 4.973 | **2.80×** | `exact(both_err)` / `some(902)` |
-| Rust | **151 / 151 (100%)** | **4.334** | 13.891 | 4.854 | **3.21×** | `exact(both_err)` / `some(722)` |
-| Bash | **100 / 100 (100%)** | **8.699** | 26.799 | 8.783 | **3.08×** | `exact(both_err)` / `some(2)` |
+| C | **85 / 85 (100%)** | **4.196** | 22.012 | 4.705 | **5.25×** | `exact` / `some(361)` |
+| Go | **67 / 67 (100%)** | **4.259** | 11.745 | 4.730 | **2.76×** | `exact(both_err)` / `some(724)` |
+| Java | **108 / 108 (100%)** | **2.976** | 9.656 | 3.401 | **3.24×** | `exact` / `some(615)` |
+| Python | **117 / 117 (100%)** | **5.209** | 16.274 | 5.727 | **3.12×** | `both_err_diff` / `some(255)` |
+| JavaScript | **116 / 116 (100%)** | **4.789** | 14.305 | 5.586 | **2.99×** | `exact(both_err)` / `some(253)` |
+| TypeScript | **111 / 111 (100%)** | **4.594** | 12.552 | 5.316 | **2.73×** | `exact(both_err)` / `some(902)` |
+| Rust | **151 / 151 (100%)** | **4.636** | 14.551 | 5.127 | **3.14×** | `exact(both_err)` / `some(722)` |
+| Bash | **100 / 100 (100%)** | **9.331** | 27.796 | 9.531 | **2.98×** | `both_err_diff` / `none` |
 
 ### 真实开源单文件对比（31 KiB – 176 KiB，`real-bench`）
 
 | 语言（文件） | 字节 | `yolowsyntax` 解析 (ms ↓) | C `tree-sitter` 解析 (ms ↓) | `yolowsyntax` `outline` (ms ↓) | 速度比 (`ts / yolow` ↑) | 等价性 / `outline` |
 |---|---:|---:|---:|---:|---:|---|
-| C (`parser.c`) | 78,797 | **1.865** | 14.066 | 1.971 | **7.54×** | `exact(both_err)` / `some(59)` |
-| Go (`decode.go`) | 36,112 | **1.700** | 4.609 | 1.752 | **2.71×** | `exact` / `some(38)` |
-| Java (`ImmutableList.java`) | 31,280 | **0.609** | 2.107 | 0.674 | **3.46×** | `exact` / `some(85)` |
-| Python (`argparse.py`) | 102,236 | **2.590** | 9.678 | 2.675 | **3.74×** | `clean(py_expr_stmt)` / `some(161)` |
-| JavaScript (`moment.js`) | 176,435 | **5.016** | 19.178 | 5.016 | **3.82×** | `exact` / `none` |
-| TypeScript (`types.ts`) | 153,859 | **7.077** | 20.494 | 7.440 | **2.90×** | `exact` / `some(372)` |
-| Rust (`searcher/mod.rs`) | 39,771 | **0.710** | 2.600 | 0.795 | **3.66×** | `exact` / `some(72)` |
-| Bash (`nvm.sh`) | 148,844 | **4.968** | 35.476 | 5.066 | **7.14×** | `exact` / `none` |
+| C (`parser.c`) | 78,797 | **2.051** | 14.911 | 2.156 | **7.27×** | `exact(both_err)` / `some(59)` |
+| Go (`decode.go`) | 36,112 | **1.805** | 4.609 | 1.911 | **2.55×** | `exact` / `some(38)` |
+| Java (`ImmutableList.java`) | 31,280 | **0.639** | 2.104 | 0.710 | **3.29×** | `exact` / `some(85)` |
+| Python (`argparse.py`) | 102,236 | **2.637** | 9.760 | 2.746 | **3.70×** | `clean(py_expr_stmt)` / `some(161)` |
+| JavaScript (`moment.js`) | 176,435 | **5.113** | 19.203 | 5.190 | **3.76×** | `exact` / `none` |
+| TypeScript (`types.ts`) | 153,859 | **7.717** | 21.475 | 8.114 | **2.78×** | `exact` / `some(372)` |
+| Rust (`searcher/mod.rs`) | 39,771 | **0.727** | 2.585 | 0.823 | **3.56×** | `exact` / `some(72)` |
+| Bash (`nvm.sh`) | 148,844 | **5.391** | 36.858 | 5.524 | **6.84×** | `exact` / `none` |
 
 ---
 

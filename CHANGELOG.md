@@ -15,7 +15,10 @@
   - Add baseline x86-64 SSE2 16B SIMD for `find_line_starts`, `rposition_newline`, and `find_byte`, plus AArch64 NEON 16B SIMD for `rposition_newline`.
   - Query OS page size dynamically via `getpagesize()` in Linux `PROT_NONE` guard-page tests (supporting 4K/16K/64K kernels) and test SSSE3/SSE2 kernels directly; fix rustdoc link warning in `src/bin/ts-convert.rs`.
 
-## 0.2.0 - 2026-12-01
+- **Benchmarks & release status (`README.md`, `docs/README.zh-CN.md`, `benchmarks/README.md`)**:
+  - Yank `0.2.0` on crates.io (superseded by `0.2.1`) and re-run the full 25-round `0.2.1` benchmark and 41-language RSS suite (`2.73×–5.25×` on ~64 KiB corpus inputs, `2.55×–7.27×` on real OSS files, `3,744–21,656 KiB` peak RSS, **5,875 / 5,875 (100.00%)** active corpus pass rate), restoring the ~64 KiB Bash parity column to `both_err_diff` / `none` after fixing the `0.2.0` Bash serialization-overflow sync bug.
+
+## 0.2.0 - 2026-12-01 (yanked — superseded by 0.2.1)
 
 - **Lift `#![forbid(unsafe_code)]` to `#![deny(unsafe_op_in_unsafe_fn)]` & hardware-adaptive SIMD dispatch (`src/hw.rs`)**: Add runtime-dispatched x86-64 AVX2/SSSE3/SSE2 and AArch64 NEON kernels with bit-identical portable scalar fallbacks, documented `// SAFETY:` invariants on every `unsafe` block, and Linux `PROT_NONE` MMU guard-page zero-overread tests across `0..=257` byte boundaries.
 - **Upgrade [`yolowzstd`](https://crates.io/crates/yolowzstd) to `0.3.1` & recompress all 41 grammar tables**: Recompress all 41 `tables/*.pslg.z` with `yolowzstd 0.3.1` entropy-guided optimal parsing (level 22 + XXH64 checksum), cutting table size by **30.85%** (`6,517,141` -> `4,506,482` bytes / `4.30 MiB`; `.crate` archive `6.28 MiB` -> `3.95 MiB`) with 100% byte-for-byte raw `.pslg` identity.
@@ -31,8 +34,8 @@
   - Replace dynamic `Box<dyn Scanner>` dispatch with concrete `AnyScanner` enum, cached-lookahead `ScanLexer`, 2-cycle bitmask `is_space`/`is_alpha`, `is_stateless()`/`clean_on_false()` state-sync elision, zero-alloc compile-time tag lookup in `html.rs`, and SIMD newline scans in `rust.rs`.
   - Rewrite `extract.rs` to walk `Arena` directly without allocating an intermediate `Nodes` tree or descending into function bodies, add O(1) `cost() == 0` error pruning, SIMD `find_line_starts`/`find_byte`, and O(1) `Lang::has_outline_rules()` short-circuit for the 9 non-symbol grammars.
 - **Verified parity, speed, and memory**:
-  - Official corpus parity remains **5,875 / 5,875 (100.00%)** across all 41 languages (`0` failed, `22` `:language(...)` skips), and ~64 KiB Bash parity upgrades from `both_err_diff` to `exact(both_err)`.
-  - Speedups vs C `tree-sitter 0.26.13` reach **2.80×–5.46×** on ~64 KiB corpus inputs (up from `1.95×–4.02×`) and **2.71×–7.54×** on standalone real OSS files (up from `2.05×–5.22×`), with post-parse `outline()` overhead reduced to ~`0.0–0.5 ms` and 41-language peak RSS reduced to **`4,104–21,624 KiB`** (down from `3,700–24,948 KiB`; `-2.3 to -4.5 MiB` on `typescript`, `bash`, `cpp`, `csharp`, `kotlin`, `verilog`).
+  - Official corpus parity remains **5,875 / 5,875 (100.00%)** across all 41 languages (`0` failed, `22` `:language(...)` skips).
+  - Speedups vs C `tree-sitter 0.26.13` reach **2.80×–5.46×** on ~64 KiB corpus inputs (up from `1.95×–4.02×`) and **2.71×–7.54×** on standalone real OSS files (up from `2.05×–5.22×`), with post-parse `outline()` overhead reduced to ~`0.0–0.5 ms` and 41-language peak RSS reduced to **`4,104–21,624 KiB`** (down from `3,700–24,948 KiB`; `-2.3 to -4.5 MiB` on `typescript`, `bash`, `cpp`, `csharp`, `kotlin`, `verilog`). (See `0.2.1` for the refreshed post-fix benchmark suite.)
 
 ## 0.1.2 - 2026-11-13
 

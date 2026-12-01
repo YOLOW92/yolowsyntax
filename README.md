@@ -20,7 +20,7 @@ A pure-Rust, hardware-adaptive parser runtime compatible with converted tree-sit
 ## At a Glance
 
 - **Zero C Toolchain, Hardware-Adaptive Pure Rust**: No `cc`, no `bindgen`, no C FFI. Uses `#![deny(unsafe_op_in_unsafe_fn)]` with runtime AVX2/SSSE3/SSE2 (x86-64) and NEON (AArch64) dispatch, bit-identical scalar fallbacks, and Linux `PROT_NONE` MMU guard-page zero-overread tests (MSRV `1.89+`, verified on Linux x86-64, Windows x86-64, and macOS AArch64).
-- **41 Embedded Languages, Lazy Zstd Decompression**: Ships `yolowzstd 0.3.1` level-22 `.pslg.z` parse tables (`4.30 MiB` across 41 grammars; `3.95 MiB` `.crate` package) and pure-Rust ports of upstream external scanners for one-shot (`&[u8]`) parsing. Only the languages you actually call are decompressed (`0.074–12.193 ms` cold load) and cached via `OnceLock` using zero-copy streaming table loading.
+- **41 Embedded Languages, Lazy Zstd Decompression**: Ships `yolowzstd 0.3.1` level-22 `.pslg.z` parse tables (`4.30 MiB` across 41 grammars; `3.95 MiB` `.crate` package) and pure-Rust ports of upstream external scanners for one-shot (`&[u8]`) parsing. Only the languages you actually call are decompressed (`0.065–12.498 ms` cold load) and cached via `OnceLock` using zero-copy streaming table loading.
 - **Scope & Compatibility**: Embeds 41 compiled grammars and ported scanners, rather than aiming for drop-in C `tree-sitter` API compatibility—there is no dynamic C grammar loading, no Tree-sitter Query DSL, and no incremental re-parsing (`tree.edit`).
 - **5,875 / 5,875 (100.00%) Active Official Corpus Cases**: Passes all `5,875` active test cases across 41 pinned upstream `test/corpus` suites (`0` failed; `5,844` S-exp matches + `31` expected `:error` cases; `22` skipped due to `:language(...)` dialect mismatch across shared suites; `:skip`/`:cst`/excluded `:platform` directives are also skipped by the runner, with `0` present here).
 - **Direct-Arena Code Outline Extraction (`outline`)**: For 32 symbol-bearing languages, walks the parse arena directly to extract `symbols`, `imports`, and contiguous `sections` (losslessly concatenating back to the original source). The remaining 9 markup/config grammars still parse into syntax trees via `api::parse()`, while `outline()` short-circuits in O(1) to `None` (also returning `None` when a file yields no definitions or exceeds `2 MiB` / `20%` error bytes).
@@ -124,35 +124,35 @@ println!("{}", tree.to_sexp(lang));
 
 ## Benchmarks
 
-Measured on **Intel Core i7-10700** (`taskset -c 4`, AVX2), **Linux 7.0.0-43-generic x86-64**, **`rustc 1.99.0`** (`--release`, `lto = "fat"`, `codegen-units = 1`) against **`tree-sitter 0.26.13`** + upstream C grammar crates (median of 25 alternating rounds). Both corpus parity and error parity are verified by the harness (`y_err == ts_err`); full scripts, RSS (`4,104–21,624 KiB`), real OSS file runs, and 41-language results are in [`benchmarks/README.md`](benchmarks/README.md).
+Measured on **Intel Core i7-10700** (`taskset -c 4`, AVX2), **Linux 7.0.0-44-generic x86-64**, **`rustc 1.99.0`** (`--release`, `lto = "fat"`, `codegen-units = 1`, `yolowsyntax 0.2.1`) against **`tree-sitter 0.26.13`** + upstream C grammar crates (median of 25 alternating rounds). Both corpus parity and error parity are verified by the harness (`y_err == ts_err`); full scripts, RSS (`3,744–21,656 KiB`), real OSS file runs, and 41-language results are in [`benchmarks/README.md`](benchmarks/README.md).
 
 ### ~64 KiB Corpus-Concatenated Suite (Historical Baseline, Hardware/Dataset-Specific)
 
-These **2.80×–5.46×** speedups apply specifically to ~64 KiB concatenated upstream `test/corpus` snippets under this harness configuration, not as a universal multiplier for all inputs:
+These **2.73×–5.25×** speedups apply specifically to ~64 KiB concatenated upstream `test/corpus` snippets under this harness configuration, not as a universal multiplier for all inputs:
 
 | Language | Active Corpus (`yolowsyntax`) | `yolowsyntax` parse (ms ↓) | C `tree-sitter` parse (ms ↓) | `yolowsyntax` `outline` (ms ↓) | Speed (`ts / yolow` ↑) | Parity / `outline` |
 |---|---:|---:|---:|---:|---:|---|
-| C | **85 / 85 (100%)** | **3.856** | 21.048 | 4.293 | **5.46×** | `exact` / `some(361)` |
-| Go | **67 / 67 (100%)** | **3.808** | 11.136 | 4.343 | **2.92×** | `exact(both_err)` / `some(724)` |
-| Java | **108 / 108 (100%)** | **2.765** | 9.141 | 3.191 | **3.31×** | `exact` / `some(615)` |
-| Python | **117 / 117 (100%)** | **4.881** | 15.624 | 5.271 | **3.20×** | `both_err_diff` / `some(255)` |
-| JavaScript | **116 / 116 (100%)** | **4.626** | 13.738 | 5.062 | **2.97×** | `exact(both_err)` / `some(253)` |
-| TypeScript | **111 / 111 (100%)** | **4.252** | 11.893 | 4.973 | **2.80×** | `exact(both_err)` / `some(902)` |
-| Rust | **151 / 151 (100%)** | **4.334** | 13.891 | 4.854 | **3.21×** | `exact(both_err)` / `some(722)` |
-| Bash | **100 / 100 (100%)** | **8.699** | 26.799 | 8.783 | **3.08×** | `exact(both_err)` / `some(2)` |
+| C | **85 / 85 (100%)** | **4.196** | 22.012 | 4.705 | **5.25×** | `exact` / `some(361)` |
+| Go | **67 / 67 (100%)** | **4.259** | 11.745 | 4.730 | **2.76×** | `exact(both_err)` / `some(724)` |
+| Java | **108 / 108 (100%)** | **2.976** | 9.656 | 3.401 | **3.24×** | `exact` / `some(615)` |
+| Python | **117 / 117 (100%)** | **5.209** | 16.274 | 5.727 | **3.12×** | `both_err_diff` / `some(255)` |
+| JavaScript | **116 / 116 (100%)** | **4.789** | 14.305 | 5.586 | **2.99×** | `exact(both_err)` / `some(253)` |
+| TypeScript | **111 / 111 (100%)** | **4.594** | 12.552 | 5.316 | **2.73×** | `exact(both_err)` / `some(902)` |
+| Rust | **151 / 151 (100%)** | **4.636** | 14.551 | 5.127 | **3.14×** | `exact(both_err)` / `some(722)` |
+| Bash | **100 / 100 (100%)** | **9.331** | 27.796 | 9.531 | **2.98×** | `both_err_diff` / `none` |
 
 ### Standalone Real-World OSS Files (31 KiB – 176 KiB, `real-bench`)
 
 | Language (File) | Bytes | `yolowsyntax` parse (ms ↓) | C `tree-sitter` parse (ms ↓) | `yolowsyntax` `outline` (ms ↓) | Speed (`ts / yolow` ↑) | Parity / `outline` |
 |---|---:|---:|---:|---:|---:|---|
-| C (`parser.c`) | 78,797 | **1.865** | 14.066 | 1.971 | **7.54×** | `exact(both_err)` / `some(59)` |
-| Go (`decode.go`) | 36,112 | **1.700** | 4.609 | 1.752 | **2.71×** | `exact` / `some(38)` |
-| Java (`ImmutableList.java`) | 31,280 | **0.609** | 2.107 | 0.674 | **3.46×** | `exact` / `some(85)` |
-| Python (`argparse.py`) | 102,236 | **2.590** | 9.678 | 2.675 | **3.74×** | `clean(py_expr_stmt)` / `some(161)` |
-| JavaScript (`moment.js`) | 176,435 | **5.016** | 19.178 | 5.016 | **3.82×** | `exact` / `none` |
-| TypeScript (`types.ts`) | 153,859 | **7.077** | 20.494 | 7.440 | **2.90×** | `exact` / `some(372)` |
-| Rust (`searcher/mod.rs`) | 39,771 | **0.710** | 2.600 | 0.795 | **3.66×** | `exact` / `some(72)` |
-| Bash (`nvm.sh`) | 148,844 | **4.968** | 35.476 | 5.066 | **7.14×** | `exact` / `none` |
+| C (`parser.c`) | 78,797 | **2.051** | 14.911 | 2.156 | **7.27×** | `exact(both_err)` / `some(59)` |
+| Go (`decode.go`) | 36,112 | **1.805** | 4.609 | 1.911 | **2.55×** | `exact` / `some(38)` |
+| Java (`ImmutableList.java`) | 31,280 | **0.639** | 2.104 | 0.710 | **3.29×** | `exact` / `some(85)` |
+| Python (`argparse.py`) | 102,236 | **2.637** | 9.760 | 2.746 | **3.70×** | `clean(py_expr_stmt)` / `some(161)` |
+| JavaScript (`moment.js`) | 176,435 | **5.113** | 19.203 | 5.190 | **3.76×** | `exact` / `none` |
+| TypeScript (`types.ts`) | 153,859 | **7.717** | 21.475 | 8.114 | **2.78×** | `exact` / `some(372)` |
+| Rust (`searcher/mod.rs`) | 39,771 | **0.727** | 2.585 | 0.823 | **3.56×** | `exact` / `some(72)` |
+| Bash (`nvm.sh`) | 148,844 | **5.391** | 36.858 | 5.524 | **6.84×** | `exact` / `none` |
 
 ---
 

@@ -1,11 +1,11 @@
 # Benchmarks: `yolowsyntax` vs C `tree-sitter`
 
-Compares `yolowsyntax` `0.2.0` (pure Rust, `#![deny(unsafe_op_in_unsafe_fn)]`, runtime AVX2/SSSE3/SSE2 & NEON dispatch) against the official C `tree-sitter` runtime (`tree-sitter` 0.26.13 + upstream grammar crates) on official grammar test corpora, ~64 KiB corpus-concatenated inputs, standalone real-world open-source files, outline extraction overhead, cold table load latency, and single-process peak RSS.
+Compares `yolowsyntax` `0.2.1` (pure Rust, `#![deny(unsafe_op_in_unsafe_fn)]`, runtime AVX2/SSSE3/SSE2 & NEON dispatch) against the official C `tree-sitter` runtime (`tree-sitter` 0.26.13 + upstream grammar crates) on official grammar test corpora, ~64 KiB corpus-concatenated inputs, standalone real-world open-source files, outline extraction overhead, cold table load latency, and single-process peak RSS.
 
 ## Environment
 
 - CPU: Intel Core i7-10700 (AVX2, pinned to CPU 4 via `taskset -c 4`)
-- OS: Linux 7.0.0-43-generic x86_64
+- OS: Linux 7.0.0-44-generic x86_64
 - Rust: `rustc 1.99.0` (`--release`, `lto = "fat"`, `codegen-units = 1`)
 - Reference crates: `tree-sitter = 0.26.13`, `tree-sitter-c = 0.24.2`, `tree-sitter-go = 0.25.0`, `tree-sitter-java = 0.23.5`, `tree-sitter-python = 0.25.0`, `tree-sitter-javascript = 0.25.0`, `tree-sitter-typescript = 0.23.2`, `tree-sitter-rust = 0.24.2`, `tree-sitter-bash = 0.25.1`
 
@@ -59,18 +59,18 @@ Across the 41 pinned upstream `test/corpus` suites (`5,897` parsed cases):
 
 Inputs are synthesized by concatenating valid upstream `test/corpus` snippets up to ~64 KiB. `yolowsyntax-compare` asserts `!truncated`, checks `has_error()` parity against C `tree-sitter`, compares field-stripped S-expressions (`parity`), and reports whether `outline()` returned `some(symbols)` (with lossless `sections` reconstruction verified) or `none`.
 
-> Note: These `2.80×–5.46×` numbers measure ~64 KiB concatenated corpus snippets on this hardware (`i7-10700`, `tree-sitter 0.26.13`); see Section 3 below for real-world standalone source files.
+> Note: These `2.73×–5.25×` numbers measure ~64 KiB concatenated corpus snippets on this hardware (`i7-10700`, `tree-sitter 0.26.13`); see Section 3 below for real-world standalone source files.
 
 | Language | Bytes | Cold Load (ms ↓) | `yolowsyntax` parse (ms ↓) | C `tree-sitter` parse (ms ↓) | `yolowsyntax` `outline` (ms ↓) | `yolowsyntax` (MB/s ↑) | C `tree-sitter` (MB/s ↑) | Speed (`ts / yolow` ↑) | Parity | `outline` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
-| C | 65,614 | 2.269 | **3.856** | 21.048 | 4.293 | **16.23** | 2.97 | **5.46×** | `exact` | `some(361)` |
-| Go | 65,623 | 0.514 | **3.808** | 11.136 | 4.343 | **16.43** | 5.62 | **2.92×** | `exact(both_err)` | `some(724)` |
-| Java | 65,597 | 0.957 | **2.765** | 9.141 | 3.191 | **22.62** | 6.84 | **3.31×** | `exact` | `some(615)` |
-| Python | 65,699 | 0.827 | **4.881** | 15.624 | 5.271 | **12.84** | 4.01 | **3.20×** | `both_err_diff` | `some(255)` |
-| JavaScript | 65,647 | 0.639 | **4.626** | 13.738 | 5.062 | **13.53** | 4.56 | **2.97×** | `exact(both_err)` | `some(253)` |
-| TypeScript | 65,615 | 1.679 | **4.252** | 11.893 | 4.973 | **14.72** | 5.26 | **2.80×** | `exact(both_err)` | `some(902)` |
-| Rust | 65,557 | 1.856 | **4.334** | 13.891 | 4.854 | **14.43** | 4.50 | **3.21×** | `exact(both_err)` | `some(722)` |
-| Bash | 65,979 | 2.700 | **8.699** | 26.799 | 8.783 | **7.23** | 2.35 | **3.08×** | `exact(both_err)` | `some(2)` |
+| C | 65,614 | 1.996 | **4.196** | 22.012 | 4.705 | **14.91** | 2.84 | **5.25×** | `exact` | `some(361)` |
+| Go | 65,623 | 0.572 | **4.259** | 11.745 | 4.730 | **14.69** | 5.33 | **2.76×** | `exact(both_err)` | `some(724)` |
+| Java | 65,597 | 0.739 | **2.976** | 9.656 | 3.401 | **21.02** | 6.48 | **3.24×** | `exact` | `some(615)` |
+| Python | 65,699 | 0.846 | **5.209** | 16.274 | 5.727 | **12.03** | 3.85 | **3.12×** | `both_err_diff` | `some(255)` |
+| JavaScript | 65,647 | 0.623 | **4.789** | 14.305 | 5.586 | **13.07** | 4.38 | **2.99×** | `exact(both_err)` | `some(253)` |
+| TypeScript | 65,615 | 1.560 | **4.594** | 12.552 | 5.316 | **13.62** | 4.99 | **2.73×** | `exact(both_err)` | `some(902)` |
+| Rust | 65,557 | 2.272 | **4.636** | 14.551 | 5.127 | **13.49** | 4.30 | **3.14×** | `exact(both_err)` | `some(722)` |
+| Bash | 65,979 | 2.370 | **9.331** | 27.796 | 9.531 | **6.74** | 2.26 | **2.98×** | `both_err_diff` | `none` |
 
 ### 3. Real-World Open-Source Files (`real-bench`, median of 25 rounds)
 
@@ -86,75 +86,75 @@ Standalone source files (31 KiB – 176 KiB) fetched from pinned upstream tags i
 
 | Language | Bytes | Cold Load (ms ↓) | `yolowsyntax` parse (ms ↓) | C `tree-sitter` parse (ms ↓) | `yolowsyntax` `outline` (ms ↓) | `yolowsyntax` (MB/s ↑) | C `tree-sitter` (MB/s ↑) | Speed (`ts / yolow` ↑) | Parity | `outline` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
-| C (`parser.c`) | 78,797 | 2.300 | **1.865** | 14.066 | 1.971 | **40.30** | 5.34 | **7.54×** | `exact(both_err)` | `some(59)` |
-| Go (`decode.go`) | 36,112 | 0.498 | **1.700** | 4.609 | 1.752 | **20.26** | 7.47 | **2.71×** | `exact` | `some(38)` |
-| Java (`ImmutableList.java`) | 31,280 | 0.720 | **0.609** | 2.107 | 0.674 | **48.98** | 14.16 | **3.46×** | `exact` | `some(85)` |
-| Python (`argparse.py`) | 102,236 | 0.829 | **2.590** | 9.678 | 2.675 | **37.65** | 10.07 | **3.74×** | `clean(py_expr_stmt)` | `some(161)` |
-| JavaScript (`moment.js`) | 176,435 | 0.633 | **5.016** | 19.178 | 5.016 | **33.55** | 8.77 | **3.82×** | `exact` | `none` |
-| TypeScript (`types.ts`) | 153,859 | 1.500 | **7.077** | 20.494 | 7.440 | **20.73** | 7.16 | **2.90×** | `exact` | `some(372)` |
-| Rust (`searcher/mod.rs`) | 39,771 | 1.689 | **0.710** | 2.600 | 0.795 | **53.46** | 14.59 | **3.66×** | `exact` | `some(72)` |
-| Bash (`nvm.sh`) | 148,844 | 2.192 | **4.968** | 35.476 | 5.066 | **28.57** | 4.00 | **7.14×** | `exact` | `none` |
+| C (`parser.c`) | 78,797 | 2.094 | **2.051** | 14.911 | 2.156 | **36.64** | 5.04 | **7.27×** | `exact(both_err)` | `some(59)` |
+| Go (`decode.go`) | 36,112 | 0.474 | **1.805** | 4.609 | 1.911 | **19.08** | 7.47 | **2.55×** | `exact` | `some(38)` |
+| Java (`ImmutableList.java`) | 31,280 | 0.721 | **0.639** | 2.104 | 0.710 | **46.68** | 14.18 | **3.29×** | `exact` | `some(85)` |
+| Python (`argparse.py`) | 102,236 | 0.836 | **2.637** | 9.760 | 2.746 | **36.98** | 9.99 | **3.70×** | `clean(py_expr_stmt)` | `some(161)` |
+| JavaScript (`moment.js`) | 176,435 | 0.604 | **5.113** | 19.203 | 5.190 | **32.91** | 8.76 | **3.76×** | `exact` | `none` |
+| TypeScript (`types.ts`) | 153,859 | 1.551 | **7.717** | 21.475 | 8.114 | **19.01** | 6.83 | **2.78×** | `exact` | `some(372)` |
+| Rust (`searcher/mod.rs`) | 39,771 | 1.734 | **0.727** | 2.585 | 0.823 | **52.19** | 14.67 | **3.56×** | `exact` | `some(72)` |
+| Bash (`nvm.sh`) | 148,844 | 2.163 | **5.391** | 36.858 | 5.524 | **26.33** | 3.85 | **6.84×** | `exact` | `none` |
 
 ### 4. Single-Process Peak RSS (`VmHWM`, KiB ↓)
 
 | Language | `yolowsyntax` (KiB ↓) | C `tree-sitter` (KiB ↓) |
 |---|---:|---:|
-| C | 8,580 | **6,056** |
-| Go | 7,416 | **6,404** |
-| Java | 7,408 | **6,036** |
-| Python | 9,008 | **7,784** |
-| JavaScript | 7,832 | **6,724** |
-| TypeScript | 8,164 | **7,436** |
-| Rust | 9,848 | **7,476** |
-| Bash | 10,412 | **9,104** |
+| C | 8,376 | **6,068** |
+| Go | 7,468 | **6,348** |
+| Java | 7,040 | **6,160** |
+| Python | 8,860 | **7,696** |
+| JavaScript | 7,828 | **6,660** |
+| TypeScript | 8,088 | **7,440** |
+| Rust | 9,876 | **7,608** |
+| Bash | 10,020 | **9,064** |
 
-*Note*: Both runs execute inside the `yolowsyntax-compare` binary (which links all 41 Zstd-compressed `.pslg.z` tables plus the 8 C grammar crates). The ~0.7–2.5 MiB difference reflects `yolowsyntax` lazily decompressing its `.pslg.z` table and building an owned heap `Language` (plus up to 768 KiB dense state LUT) on first use (`OnceLock`), whereas the C grammar crates place their parse tables directly in static `.rodata`.
+*Note*: Both runs execute inside the `yolowsyntax-compare` binary (which links all 41 Zstd-compressed `.pslg.z` tables plus the 8 C grammar crates). The ~0.6–2.3 MiB difference reflects `yolowsyntax` lazily decompressing its `.pslg.z` table and building an owned heap `Language` (plus up to 768 KiB dense state LUT) on first use (`OnceLock`), whereas the C grammar crates place their parse tables directly in static `.rodata`.
 
 ### 5. All 41 Languages (`all-corpus`, `all-bench 64 15`, `run_rss.py --all`)
 
-All **5,875 / 5,875 (100.00%)** active corpus test cases pass across all 41 grammars (`22` `:language(...)` skips: `typescript` 1, `tsx` 1, `php` 2, `ocaml` 18). For the 9 markup/config grammars without symbol rules (`css`, `html`, `svelte`, `nix`, `dockerfile`, `make`, `scheme`, `hcl`, `vue`), `outline()` short-circuits in O(1) before parsing (`0.000–0.001 ms`), while `api::parse()` parses the full syntax tree.
+All **5,875 / 5,875 (100.00%)** active corpus test cases pass across all 41 grammars (`22` `:language(...)` skips: `typescript` 1, `tsx` 1, `php` 2, `ocaml` 18). For the 9 markup/config grammars without symbol rules (`css`, `html`, `svelte`, `nix`, `dockerfile`, `make`, `scheme`, `hcl`, `vue`), `outline()` short-circuits in O(1) before parsing (`0.000 ms`), while `api::parse()` parses the full syntax tree.
 
 | Language | Corpus Pass | Skipped | Cold Load (ms ↓) | `parse` (ms ↓) | `outline` (ms ↓) | Throughput (MB/s ↑) | `has_error` | `outline` | Peak RSS (KiB ↓) |
 |---|---:|---:|---:|---:|---:|---:|---|---|---:|
-| `c` | 85 / 85 (100.00%) | 0 | 1.919 | 4.178 | 4.636 | 14.98 | `false` | `some(361)` | 8,564 |
-| `cpp` | 198 / 198 (100.00%) | 0 | 8.566 | 5.254 | 5.798 | 11.95 | `false` | `some(466)` | 15,820 |
-| `csharp` | 179 / 179 (100.00%) | 0 | 4.935 | 6.780 | 7.260 | 9.23 | `true` | `some(473)` | 12,576 |
-| `go` | 67 / 67 (100.00%) | 0 | 0.475 | 3.773 | 4.189 | 16.59 | `true` | `some(724)` | 7,476 |
-| `java` | 108 / 108 (100.00%) | 0 | 0.710 | 2.799 | 3.225 | 22.35 | `false` | `some(615)` | 7,368 |
-| `javascript` | 116 / 116 (100.00%) | 0 | 0.612 | 4.527 | 4.919 | 13.83 | `true` | `some(253)` | 7,808 |
-| `typescript` | 111 / 111 (100.00%) | 1 | 1.484 | 4.264 | 4.874 | 14.67 | `true` | `some(902)` | 8,300 |
-| `tsx` | 111 / 111 (100.00%) | 1 | 1.843 | 4.207 | 4.834 | 14.87 | `true` | `some(902)` | 8,260 |
-| `php` | 146 / 146 (100.00%) | 2 | 1.190 | 8.366 | 8.797 | 7.48 | `true` | `some(314)` | 9,404 |
-| `python` | 117 / 117 (100.00%) | 0 | 0.828 | 4.754 | 5.123 | 13.18 | `true` | `some(255)` | 8,968 |
-| `rust` | 151 / 151 (100.00%) | 0 | 1.664 | 4.309 | 4.780 | 14.51 | `true` | `some(722)` | 9,720 |
-| `lua` | 37 / 37 (100.00%) | 0 | 0.134 | 0.253 | 0.253 | 248.02 | `true` | `none` | 4,104 |
-| `bash` | 100 / 100 (100.00%) | 0 | 2.205 | 8.472 | 8.576 | 7.43 | `true` | `some(2)` | 10,420 |
-| `ruby` | 291 / 291 (100.00%) | 0 | 1.940 | 0.304 | 0.381 | 205.67 | `false` | `some(76)` | 7,212 |
-| `kotlin` | 1413 / 1413 (100.00%) | 0 | 12.193 | 8.875 | 9.508 | 7.12 | `true` | `some(793)` | 21,624 |
-| `css` | 40 / 40 (100.00%) | 0 | 0.276 | 2.312 | 0.000 | 27.03 | `false` | `none` | 6,468 |
-| `html` | 20 / 20 (100.00%) | 0 | 0.074 | 3.642 | 0.000 | 17.17 | `false` | `none` | 6,096 |
-| `objc` | 75 / 75 (100.00%) | 0 | 4.508 | 3.903 | 4.154 | 16.02 | `false` | `some(257)` | 11,600 |
-| `dart` | 205 / 205 (100.00%) | 0 | 1.293 | 14.286 | 14.271 | 4.38 | `true` | `none` | 12,756 |
-| `julia` | 63 / 63 (100.00%) | 0 | 4.070 | 5.658 | 6.257 | 11.07 | `false` | `some(480)` | 13,760 |
-| `nix` | 54 / 54 (100.00%) | 0 | 0.206 | 3.876 | 0.000 | 16.13 | `true` | `none` | 6,192 |
-| `dockerfile` | 113 / 113 (100.00%) | 0 | 0.178 | 2.777 | 0.000 | 22.53 | `true` | `none` | 6,096 |
-| `ocaml` | 86 / 86 (100.00%) | 18 | 5.576 | 2.917 | 2.923 | 21.43 | `true` | `none` | 13,288 |
-| `elixir` | 293 / 293 (100.00%) | 0 | 4.496 | 8.553 | 9.234 | 7.31 | `true` | `some(138)` | 14,376 |
-| `r` | 89 / 89 (100.00%) | 0 | 0.824 | 20.609 | 20.842 | 3.05 | `true` | `none` | 11,252 |
-| `svelte` | 45 / 45 (100.00%) | 0 | 0.120 | 23.012 | 0.001 | 2.72 | `false` | `none` | 12,012 |
-| `solidity` | 126 / 126 (100.00%) | 0 | 0.833 | 2.035 | 2.526 | 30.76 | `false` | `some(1216)` | 6,900 |
-| `groovy` | 87 / 87 (100.00%) | 0 | 0.975 | 5.469 | 5.817 | 11.44 | `true` | `some(234)` | 10,576 |
-| `make` | 117 / 117 (100.00%) | 0 | 0.392 | 2.053 | 0.000 | 30.51 | `false` | `none` | 6,372 |
-| `scheme` | 41 / 41 (100.00%) | 0 | 0.268 | 3.700 | 0.000 | 16.90 | `true` | `none` | 7,104 |
-| `commonlisp` | 42 / 42 (100.00%) | 0 | 1.391 | 3.017 | 3.281 | 20.73 | `false` | `some(70)` | 8,896 |
-| `pascal` | 88 / 88 (100.00%) | 0 | 1.101 | 3.494 | 3.489 | 18.01 | `true` | `none` | 8,528 |
-| `gleam` | 79 / 79 (100.00%) | 0 | 0.724 | 5.130 | 5.461 | 12.20 | `false` | `some(492)` | 7,704 |
-| `powershell` | 165 / 165 (100.00%) | 0 | 1.635 | 3.750 | 3.966 | 16.69 | `false` | `some(234)` | 9,688 |
-| `cmake` | 68 / 68 (100.00%) | 0 | 0.169 | 4.517 | 4.789 | 13.84 | `false` | `some(130)` | 7,924 |
-| `erlang` | 230 / 230 (100.00%) | 0 | 0.604 | 13.743 | 13.820 | 4.55 | `true` | `none` | 12,520 |
-| `hcl` | 102 / 102 (100.00%) | 0 | 0.461 | 3.587 | 0.000 | 17.89 | `true` | `none` | 8,168 |
-| `vue` | 10 / 10 (100.00%) | 0 | 0.077 | 1.808 | 0.000 | 34.59 | `true` | `none` | 5,636 |
-| `d` | 218 / 218 (100.00%) | 0 | 3.799 | 0.274 | 0.306 | 228.38 | `false` | `some(18)` | 9,944 |
-| `elm` | 119 / 119 (100.00%) | 0 | 0.578 | 0.887 | 0.892 | 70.69 | `true` | `none` | 5,128 |
-| `verilog` | 70 / 70 (100.00%) | 0 | 6.833 | 6.042 | 6.703 | 10.35 | `false` | `some(860)` | 14,104 |
-| **Total (41 langs)** | **5,875 / 5,875 (100.00%)** | **22** | **0.074–12.193** | **0.253–23.012** | **0.000–20.842** | **2.72–248.02** | — | — | **4,104–21,624** |
+| `c` | 85 / 85 (100.00%) | 0 | 2.405 | 4.595 | 5.037 | 13.62 | `false` | `some(361)` | 8,376 |
+| `cpp` | 198 / 198 (100.00%) | 0 | 8.612 | 5.828 | 6.420 | 10.77 | `false` | `some(466)` | 15,816 |
+| `csharp` | 179 / 179 (100.00%) | 0 | 5.153 | 7.485 | 8.069 | 8.36 | `true` | `some(473)` | 12,604 |
+| `go` | 67 / 67 (100.00%) | 0 | 0.477 | 4.228 | 4.692 | 14.80 | `true` | `some(724)` | 7,484 |
+| `java` | 108 / 108 (100.00%) | 0 | 0.698 | 2.921 | 3.372 | 21.42 | `false` | `some(615)` | 7,096 |
+| `javascript` | 116 / 116 (100.00%) | 0 | 0.591 | 4.882 | 5.385 | 12.82 | `true` | `some(253)` | 7,900 |
+| `typescript` | 111 / 111 (100.00%) | 1 | 1.490 | 4.553 | 5.341 | 13.75 | `true` | `some(902)` | 8,148 |
+| `tsx` | 111 / 111 (100.00%) | 1 | 1.632 | 4.509 | 5.321 | 13.88 | `true` | `some(902)` | 8,216 |
+| `php` | 146 / 146 (100.00%) | 2 | 1.324 | 8.888 | 9.428 | 7.04 | `true` | `some(314)` | 9,628 |
+| `python` | 117 / 117 (100.00%) | 0 | 0.829 | 5.233 | 5.565 | 11.97 | `true` | `some(255)` | 8,856 |
+| `rust` | 151 / 151 (100.00%) | 0 | 1.668 | 4.601 | 5.184 | 13.59 | `true` | `some(722)` | 9,772 |
+| `lua` | 37 / 37 (100.00%) | 0 | 0.130 | 0.260 | 0.266 | 241.33 | `true` | `none` | 3,744 |
+| `bash` | 100 / 100 (100.00%) | 0 | 2.457 | 9.209 | 9.320 | 6.83 | `true` | `none` | 10,004 |
+| `ruby` | 291 / 291 (100.00%) | 0 | 2.125 | 0.315 | 0.396 | 198.54 | `false` | `some(76)` | 7,488 |
+| `kotlin` | 1413 / 1413 (100.00%) | 0 | 12.498 | 9.627 | 10.255 | 6.56 | `true` | `some(793)` | 21,656 |
+| `css` | 40 / 40 (100.00%) | 0 | 0.277 | 2.487 | 0.000 | 25.13 | `false` | `none` | 6,380 |
+| `html` | 20 / 20 (100.00%) | 0 | 0.065 | 3.909 | 0.000 | 16.00 | `false` | `none` | 6,060 |
+| `objc` | 75 / 75 (100.00%) | 0 | 5.001 | 4.287 | 4.628 | 14.59 | `false` | `some(257)` | 11,676 |
+| `dart` | 205 / 205 (100.00%) | 0 | 1.364 | 15.538 | 15.802 | 4.02 | `true` | `none` | 12,732 |
+| `julia` | 63 / 63 (100.00%) | 0 | 4.555 | 6.130 | 6.889 | 10.22 | `false` | `some(480)` | 13,912 |
+| `nix` | 54 / 54 (100.00%) | 0 | 0.186 | 4.219 | 0.000 | 14.82 | `true` | `none` | 6,204 |
+| `dockerfile` | 113 / 113 (100.00%) | 0 | 0.182 | 2.991 | 0.000 | 20.92 | `true` | `none` | 6,320 |
+| `ocaml` | 86 / 86 (100.00%) | 18 | 6.415 | 3.102 | 3.158 | 20.16 | `true` | `none` | 13,416 |
+| `elixir` | 293 / 293 (100.00%) | 0 | 5.144 | 9.041 | 9.744 | 6.92 | `true` | `some(138)` | 14,400 |
+| `r` | 89 / 89 (100.00%) | 0 | 0.839 | 21.230 | 21.691 | 2.96 | `true` | `none` | 11,332 |
+| `svelte` | 45 / 45 (100.00%) | 0 | 0.116 | 23.906 | 0.000 | 2.62 | `false` | `none` | 11,992 |
+| `solidity` | 126 / 126 (100.00%) | 0 | 0.785 | 2.059 | 2.589 | 30.40 | `false` | `some(1216)` | 6,960 |
+| `groovy` | 87 / 87 (100.00%) | 0 | 0.947 | 5.835 | 6.219 | 10.72 | `true` | `some(234)` | 10,500 |
+| `make` | 117 / 117 (100.00%) | 0 | 0.376 | 2.067 | 0.000 | 30.30 | `false` | `none` | 6,392 |
+| `scheme` | 41 / 41 (100.00%) | 0 | 0.286 | 3.982 | 0.000 | 15.70 | `true` | `none` | 7,284 |
+| `commonlisp` | 42 / 42 (100.00%) | 0 | 1.411 | 3.205 | 3.472 | 19.51 | `false` | `some(70)` | 9,012 |
+| `pascal` | 88 / 88 (100.00%) | 0 | 1.055 | 3.538 | 3.575 | 17.78 | `true` | `none` | 8,464 |
+| `gleam` | 79 / 79 (100.00%) | 0 | 0.651 | 5.296 | 5.710 | 11.82 | `false` | `some(492)` | 7,740 |
+| `powershell` | 165 / 165 (100.00%) | 0 | 1.592 | 3.753 | 3.976 | 16.67 | `false` | `some(234)` | 9,632 |
+| `cmake` | 68 / 68 (100.00%) | 0 | 0.168 | 4.716 | 5.038 | 13.25 | `false` | `some(130)` | 8,020 |
+| `erlang` | 230 / 230 (100.00%) | 0 | 0.614 | 14.143 | 14.192 | 4.42 | `true` | `none` | 12,368 |
+| `hcl` | 102 / 102 (100.00%) | 0 | 0.465 | 3.644 | 0.000 | 17.61 | `true` | `none` | 8,192 |
+| `vue` | 10 / 10 (100.00%) | 0 | 0.076 | 1.836 | 0.000 | 34.05 | `true` | `none` | 5,740 |
+| `d` | 218 / 218 (100.00%) | 0 | 3.595 | 0.272 | 0.307 | 230.27 | `false` | `some(18)` | 10,104 |
+| `elm` | 119 / 119 (100.00%) | 0 | 0.584 | 0.897 | 0.908 | 69.91 | `true` | `none` | 5,108 |
+| `verilog` | 70 / 70 (100.00%) | 0 | 6.935 | 6.202 | 6.924 | 10.08 | `false` | `some(860)` | 14,248 |
+| **Total (41 langs)** | **5,875 / 5,875 (100.00%)** | **22** | **0.065–12.498** | **0.260–23.906** | **0.000–21.691** | **2.62–241.33** | — | — | **3,744–21,656** |
