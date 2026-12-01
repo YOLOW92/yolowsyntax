@@ -270,7 +270,7 @@ pub(crate) fn build_lex_accel(t: &LexTable) -> LexAccel {
                 seg.packed
             };
             let mut loop_id = NO_LOOP;
-            if kind != 0 && tgt == s as u16 {
+            if kind != 0 && tgt as usize == s {
                 let key = (u64::MAX, u64::MAX, kind);
                 if let Some(&id) = loop_map.get(&key) {
                     loop_id = id;
@@ -302,7 +302,6 @@ pub(crate) fn build_lex_accel(t: &LexTable) -> LexAccel {
         let mut first_seg = true;
         let mut valid_row = true;
         let mut pos = 0usize;
-        let s_u16 = s as u16;
         let (mut m1, mut m2) = (0u128, 0u128);
         for k in 0..(b - a) {
             let seg = t.segs[a + k];
@@ -328,7 +327,7 @@ pub(crate) fn build_lex_accel(t: &LexTable) -> LexAccel {
                     } else if kind == 1 && sink_accept[tgt as usize] != NO_SYM {
                         (3u16 << 14) | sink_accept[tgt as usize]
                     } else {
-                        if tgt == s_u16 {
+                        if tgt as usize == s {
                             let rm = range_mask_u128(pos, end);
                             if kind == 1 {
                                 m1 |= rm;

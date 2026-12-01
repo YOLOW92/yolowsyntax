@@ -87,9 +87,11 @@ impl R {
     }
 
     fn pop(&mut self, expected: u8) -> bool {
-        match self.scopes.pop() {
-            Some(s) => s == expected,
-            None => false,
+        if self.scopes.last().copied() == Some(expected) {
+            self.scopes.pop();
+            true
+        } else {
+            false
         }
     }
 

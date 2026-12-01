@@ -590,6 +590,8 @@ pub(crate) fn find_line_starts(bytes: &[u8], out: &mut Vec<usize>) {
             unsafe { find_line_starts_avx2(bytes, out) };
             return;
         }
+        find_line_starts_sse2(bytes, out);
+        return;
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -630,6 +632,28 @@ unsafe fn find_line_starts_avx2(bytes: &[u8], out: &mut Vec<usize>) {
     find_line_starts_scalar(&bytes[p..], p, out);
 }
 
+#[cfg(target_arch = "x86_64")]
+fn find_line_starts_sse2(bytes: &[u8], out: &mut Vec<usize>) {
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut p = 0usize;
+    // SAFETY: x86-64 基线必含 SSE2，循环守卫 `p + 16 <= len`。
+    unsafe {
+        let v_nl = _mm_set1_epi8(b'\n' as i8);
+        while p + 16 <= len {
+            let v = _mm_loadu_si128(ptr.add(p) as *const __m128i);
+            let mut m = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_nl)) as u32;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                out.push(p + k + 1);
+                m &= m - 1;
+            }
+            p += 16;
+        }
+    }
+    find_line_starts_scalar(&bytes[p..], p, out);
+}
+
 #[cfg(target_arch = "aarch64")]
 fn find_line_starts_neon(bytes: &[u8], out: &mut Vec<usize>) {
     let len = bytes.len();
@@ -663,6 +687,15 @@ pub(crate) fn rposition_newline(bytes: &[u8]) -> Option<usize> {
             // SAFETY: 已检测支持 AVX2。
             return unsafe { rposition_newline_avx2(bytes) };
         }
+        if bytes.len() >= 16 {
+            return rposition_newline_sse2(bytes);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if bytes.len() >= 16 {
+            return rposition_newline_neon(bytes);
+        }
     }
     bytes.iter().rposition(|&b| b == b'\n')
 }
@@ -685,7 +718,46 @@ unsafe fn rposition_newline_avx2(bytes: &[u8]) -> Option<usize> {
     bytes[..p].iter().rposition(|&b| b == b'\n')
 }
 
-/// 向量化查找首个 `\n` 的相对位置（用于 `extract::line_end` 与外部扫描器行注释）。
+#[cfg(target_arch = "x86_64")]
+fn rposition_newline_sse2(bytes: &[u8]) -> Option<usize> {
+    let ptr = bytes.as_ptr();
+    let mut p = bytes.len();
+    // SAFETY: x86-64 基线必含 SSE2，循环守卫 `p >= 16` 且递减后 `p + 16 <= bytes.len()`。
+    unsafe {
+        let v_nl = _mm_set1_epi8(b'\n' as i8);
+        while p >= 16 {
+            p -= 16;
+            let v = _mm_loadu_si128(ptr.add(p) as *const __m128i);
+            let m = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_nl)) as u16;
+            if m != 0 {
+                return Some(p + (15 - m.leading_zeros() as usize));
+            }
+        }
+    }
+    bytes[..p].iter().rposition(|&b| b == b'\n')
+}
+
+#[cfg(target_arch = "aarch64")]
+fn rposition_newline_neon(bytes: &[u8]) -> Option<usize> {
+    let ptr = bytes.as_ptr();
+    let mut p = bytes.len();
+    // SAFETY: AArch64 标配 NEON，循环守卫 `p >= 16` 且递减后 `p + 16 <= bytes.len()`。
+    unsafe {
+        let v_nl = vdupq_n_u8(b'\n');
+        while p >= 16 {
+            p -= 16;
+            let v = vld1q_u8(ptr.add(p));
+            let eq = vceqq_u8(v, v_nl);
+            if vmaxvq_u8(eq) != 0 {
+                let m = neon_movemask_u8(eq);
+                return Some(p + (15 - m.leading_zeros() as usize));
+            }
+        }
+    }
+    bytes[..p].iter().rposition(|&b| b == b'\n')
+}
+
+/// 向量化查找首个目标字节的相对位置（用于 `extract::line_end` 与外部扫描器行注释）。
 #[inline]
 pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
@@ -693,6 +765,9 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
         if bytes.len() >= 32 && has_avx2() {
             // SAFETY: 已检测支持 AVX2。
             return unsafe { find_byte_avx2(bytes, needle) };
+        }
+        if bytes.len() >= 16 {
+            return find_byte_sse2(bytes, needle);
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -723,6 +798,26 @@ unsafe fn find_byte_avx2(bytes: &[u8], needle: u8) -> Option<usize> {
     bytes[p..].iter().position(|&b| b == needle).map(|k| p + k)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn find_byte_sse2(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut p = 0usize;
+    // SAFETY: x86-64 基线必含 SSE2，循环守卫 `p + 16 <= len`。
+    unsafe {
+        let v_n = _mm_set1_epi8(needle as i8);
+        while p + 16 <= len {
+            let v = _mm_loadu_si128(ptr.add(p) as *const __m128i);
+            let m = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_n)) as u32;
+            if m != 0 {
+                return Some(p + m.trailing_zeros() as usize);
+            }
+            p += 16;
+        }
+    }
+    bytes[p..].iter().position(|&b| b == needle).map(|k| p + k)
+}
+
 #[cfg(target_arch = "aarch64")]
 fn find_byte_neon(bytes: &[u8], needle: u8) -> Option<usize> {
     let len = bytes.len();
@@ -746,14 +841,18 @@ fn find_byte_neon(bytes: &[u8], needle: u8) -> Option<usize> {
 /// 批量解码小端 `u16` 切片（小端架构单次 `memcpy`，零清零初始化）。
 #[inline]
 pub(crate) fn decode_le_u16_vec(src: &[u8], n: usize) -> Vec<u16> {
-    debug_assert_eq!(src.len(), n * 2);
+    let byte_len = n
+        .checked_mul(2)
+        .expect("decode_le_u16_vec byte_len overflow");
+    assert_eq!(src.len(), byte_len);
     #[cfg(target_endian = "little")]
     {
         let mut out = Vec::<u16>::with_capacity(n);
         if n > 0 {
-            // SAFETY: 小端字节序下 `u16` 内存表示与 LE 字节流完全一致；`out` 已分配 `n` 个 `u16`（`n * 2` 字节）且源切片长度恰好为 `n * 2`，二者不重叠。
+            // SAFETY: 小端字节序下 `u16` 内存表示与 LE 字节流完全一致；上方运行时断言保证 `src.len() == n * 2`，
+            // `out` 已分配 `n` 个 `u16`（`byte_len` 字节），且与 `src` 不重叠。
             unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, n * 2);
+                core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, byte_len);
                 out.set_len(n);
             }
         }
@@ -772,14 +871,18 @@ pub(crate) fn decode_le_u16_vec(src: &[u8], n: usize) -> Vec<u16> {
 /// 批量解码小端 `u32` 切片（小端架构单次 `memcpy`，零清零初始化）。
 #[inline]
 pub(crate) fn decode_le_u32_vec(src: &[u8], n: usize) -> Vec<u32> {
-    debug_assert_eq!(src.len(), n * 4);
+    let byte_len = n
+        .checked_mul(4)
+        .expect("decode_le_u32_vec byte_len overflow");
+    assert_eq!(src.len(), byte_len);
     #[cfg(target_endian = "little")]
     {
         let mut out = Vec::<u32>::with_capacity(n);
         if n > 0 {
-            // SAFETY: 小端字节序下 `u32` 内存表示与 LE 字节流完全一致；`out` 已分配 `n` 个 `u32`（`n * 4` 字节）且源切片长度恰好为 `n * 4`，二者不重叠。
+            // SAFETY: 小端字节序下 `u32` 内存表示与 LE 字节流完全一致；上方运行时断言保证 `src.len() == n * 4`，
+            // `out` 已分配 `n` 个 `u32`（`byte_len` 字节），且与 `src` 不重叠。
             unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, n * 4);
+                core::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, byte_len);
                 out.set_len(n);
             }
         }
@@ -842,6 +945,16 @@ mod tests {
                             got, expected,
                             "len={len} stop={stop} stopper={stopper} nl={count_nl}"
                         );
+                        #[cfg(target_arch = "x86_64")]
+                        if has_ssse3() {
+                            // SAFETY: 已检测支持 SSSE3。
+                            let got_s3 =
+                                unsafe { scan_ascii_lut_ssse3(&buf, &lut, lo, hi, count_nl) };
+                            assert_eq!(
+                                got_s3, expected,
+                                "ssse3 len={len} stop={stop} stopper={stopper} nl={count_nl}"
+                            );
+                        }
                     }
                 }
             }
@@ -885,6 +998,20 @@ mod tests {
                 buf.iter().rposition(|&b| b == b'\n')
             );
             assert_eq!(find_byte(&buf, b'\n'), buf.iter().position(|&b| b == b'\n'));
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut sse2_starts = vec![0];
+                find_line_starts_sse2(&buf, &mut sse2_starts);
+                assert_eq!(sse2_starts, want);
+                assert_eq!(
+                    rposition_newline_sse2(&buf),
+                    buf.iter().rposition(|&b| b == b'\n')
+                );
+                assert_eq!(
+                    find_byte_sse2(&buf, b'\n'),
+                    buf.iter().position(|&b| b == b'\n')
+                );
+            }
         }
     }
 
@@ -893,7 +1020,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn guard_page_zero_overread_all_simd_primitives() {
-        const PAGE: usize = 4096;
         const PROT_READ: i32 = 1;
         const PROT_WRITE: i32 = 2;
         const PROT_NONE: i32 = 0;
@@ -901,6 +1027,7 @@ mod tests {
         const MAP_ANONYMOUS: i32 = 0x20;
 
         unsafe extern "C" {
+            fn getpagesize() -> i32;
             fn mmap(
                 addr: *mut u8,
                 length: usize,
@@ -913,11 +1040,18 @@ mod tests {
             fn munmap(addr: *mut u8, length: usize) -> i32;
         }
 
+        // SAFETY: `getpagesize()` 无前置条件，返回系统页大小（兼容 4K/16K/64K 页）。
+        let page = unsafe { getpagesize() } as usize;
+        assert!(
+            page >= 4096 && page.is_power_of_two(),
+            "invalid page size {page}"
+        );
+
         // SAFETY: 映射 2 个匿名页，并将第 2 页设为 PROT_NONE 护卫页；结束时 munmap 释放。
         let base = unsafe {
             mmap(
                 core::ptr::null_mut(),
-                PAGE * 2,
+                page * 2,
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
@@ -925,8 +1059,8 @@ mod tests {
             )
         };
         assert_ne!(base, usize::MAX as *mut u8, "mmap failed");
-        // SAFETY: `base.add(PAGE)` 位于映射的第 2 页起点。
-        assert_eq!(unsafe { mprotect(base.add(PAGE), PAGE, PROT_NONE) }, 0);
+        // SAFETY: `base.add(page)` 位于映射的第 2 页起点。
+        assert_eq!(unsafe { mprotect(base.add(page), page, PROT_NONE) }, 0);
 
         let mut lo = 0u64;
         let mut hi = 0u64;
@@ -943,9 +1077,9 @@ mod tests {
         let lut = build_ascii_lut16(lo, hi);
 
         for len in 0..=257usize {
-            // SAFETY: `PAGE - len..PAGE` 完整落在可读写第 1 页内，紧贴护卫页边界。
+            // SAFETY: `page - len..page` 完整落在可读写第 1 页内，紧贴护卫页边界。
             let slice = unsafe {
-                let ptr = base.add(PAGE - len);
+                let ptr = base.add(page - len);
                 for k in 0..len {
                     *ptr.add(k) = if k % 17 == 16 { b'\n' } else { b'a' };
                 }
@@ -962,6 +1096,14 @@ mod tests {
                         want
                     );
                 }
+                #[cfg(target_arch = "x86_64")]
+                if has_ssse3() {
+                    // SAFETY: 已检查 `has_ssse3()`。
+                    assert_eq!(
+                        unsafe { scan_ascii_lut_ssse3(slice, &lut, lo, hi, count_nl) },
+                        want
+                    );
+                }
             }
             let mut starts = Vec::new();
             find_line_starts(slice, &mut starts);
@@ -975,6 +1117,21 @@ mod tests {
                 slice.iter().position(|&b| b == b'\n')
             );
             assert_eq!(find_byte(slice, b'Z'), None);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut sse2_starts = vec![0];
+                find_line_starts_sse2(slice, &mut sse2_starts);
+                assert_eq!(sse2_starts, starts);
+                assert_eq!(
+                    rposition_newline_sse2(slice),
+                    slice.iter().rposition(|&b| b == b'\n')
+                );
+                assert_eq!(
+                    find_byte_sse2(slice, b'\n'),
+                    slice.iter().position(|&b| b == b'\n')
+                );
+                assert_eq!(find_byte_sse2(slice, b'Z'), None);
+            }
 
             if len.is_multiple_of(2) {
                 let _ = decode_le_u16_vec(slice, len / 2);
@@ -990,7 +1147,7 @@ mod tests {
             let bytes = total_u16 * 2;
             // SAFETY: 偏移保持 2 字节对齐并紧贴护卫页。
             unsafe {
-                let ptr = base.add(PAGE - bytes) as *mut u16;
+                let ptr = base.add(page - bytes) as *mut u16;
                 for k in 0..n {
                     *ptr.add(k) = (k * 2 + 1) as u16;
                 }
@@ -1011,7 +1168,7 @@ mod tests {
 
         // SAFETY: 释放先前 mmap 的两页映射。
         unsafe {
-            munmap(base, PAGE * 2);
+            munmap(base, page * 2);
         }
     }
 }

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.1 - 2026-12-01
+
+- **Public-API memory soundness & hard index guards (`src/tree.rs`, `src/stack.rs`, `src/parser.rs`, `src/hw.rs`)**:
+  - Remove all unchecked indexing (`get_unchecked` / `get_unchecked_mut`) from public `Arena` and `Stack` accessors so arbitrary safe callers can never trigger UB; restrict unchecked fast-path helpers to `pub(crate) unsafe fn` invoked solely inside `Parser::run` after an O(1) initial-invariant check (`trusted`).
+  - Upgrade `hw::decode_le_u16_vec` / `decode_le_u32_vec` length checks from `debug_assert_eq!` to checked runtime `assert_eq!` with `checked_mul`, fix `Arena::new_node` visible-descendant overflow (`saturating_add`), add `saturating_add` guard in `Lexer::run_impl`, and enforce hard arena/cold/stack index caps in `Parser::over_budget` for 26-bit/31-bit packed indices.
+- **External scanner synchronization fixes (`src/scanner/r.rs`, `src/parser.rs`)**:
+  - Fix `R::pop` to verify the expected scope before popping, preserving `clean_on_false()` and eliminating parse-tree corruption on mismatched R brackets during error recovery.
+  - Invalidate `scanner_synced_ext` when a stateful scanner overflows or truncates its serialization buffer (e.g., Bash `> 1024 B` heredoc delimiters) or returns an out-of-range external token index.
+- **Grammar table validation & GLR parity hardening (`src/table.rs`, `src/accel.rs`, `src/parser.rs`)**:
+  - Fix `Language::for_each_token_actions` slice panic on valid `token_count == 0` tables, reject `symbol_count + alias_count > SYM_ERROR_REPEAT` (preventing sentinel collisions) and `lex.state_count() > u16::MAX` (preventing state wraparound), and widen `build_lex_accel` self-loop comparison.
+  - Truncate `Arena::vc_cache` on GLR `select_children` rollback, align `run_single_lr1_impl` GLR handoff (`last_position` / `node_count_at_last_error` / `is_active(0)`), and check cooperative wall-clock timeout immediately after `condense_stack`.
+- **Cross-architecture SIMD & portability (`src/hw.rs`, `tests/safety.rs`, `src/bin/ts-convert.rs`)**:
+  - Add baseline x86-64 SSE2 16B SIMD for `find_line_starts`, `rposition_newline`, and `find_byte`, plus AArch64 NEON 16B SIMD for `rposition_newline`.
+  - Query OS page size dynamically via `getpagesize()` in Linux `PROT_NONE` guard-page tests (supporting 4K/16K/64K kernels) and test SSSE3/SSE2 kernels directly; fix rustdoc link warning in `src/bin/ts-convert.rs`.
+
 ## 0.2.0 - 2026-12-01
 
 - **Lift `#![forbid(unsafe_code)]` to `#![deny(unsafe_op_in_unsafe_fn)]` & hardware-adaptive SIMD dispatch (`src/hw.rs`)**: Add runtime-dispatched x86-64 AVX2/SSSE3/SSE2 and AArch64 NEON kernels with bit-identical portable scalar fallbacks, documented `// SAFETY:` invariants on every `unsafe` block, and Linux `PROT_NONE` MMU guard-page zero-overread tests across `0..=257` byte boundaries.

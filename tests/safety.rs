@@ -401,19 +401,16 @@ fn triggers_stack_and_arena_compaction_cleanly() {
 
 #[test]
 fn cold_ext_overflow_over_254_distinct_scanner_states() {
-    // 构造 270 个各不相同的嵌套 HTML 自定义标签，迫使外部扫描器状态表超过 254（触发 EXT_COLD_U8 -> ColdNode::ext）
+    // 构造 270 个各不相同的 HTML 自定义标签，迫使外部扫描器状态表超过 254（触发 EXT_COLD_U8 -> ColdNode::ext），
+    // 同时保持每条状态远小于 MAX_SERIALIZED (1024B) 不触发上游截断。
     let html = Lang::Html.table().unwrap();
     let mut src = String::with_capacity(8192);
     for i in 0..270 {
-        src.push_str(&format!("<x{i}>"));
-    }
-    src.push_str("payload");
-    for i in (0..270).rev() {
-        src.push_str(&format!("</x{i}>"));
+        src.push_str(&format!("<x{i}>p</x{i}>"));
     }
     let tree = parse(html, src.as_bytes(), Limits::default());
     assert!(!tree.truncated);
-    assert!(!tree.has_error(), "unexpected error in deeply nested html");
+    assert!(!tree.has_error(), "unexpected error in custom-tag html");
     assert!(
         tree.arena.ext.len() > 254,
         "expected > 254 distinct external scanner states, got {}",
@@ -456,7 +453,6 @@ fn direct_arena_outline_handles_empty_errors_utf8_and_crlf() {
 #[cfg(target_os = "linux")]
 #[test]
 fn guard_page_full_parser_zero_overread() {
-    const PAGE: usize = 4096;
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
     const PROT_NONE: i32 = 0;
@@ -464,6 +460,7 @@ fn guard_page_full_parser_zero_overread() {
     const MAP_ANONYMOUS: i32 = 0x20;
 
     unsafe extern "C" {
+        fn getpagesize() -> i32;
         fn mmap(
             addr: *mut u8,
             length: usize,
@@ -476,11 +473,15 @@ fn guard_page_full_parser_zero_overread() {
         fn munmap(addr: *mut u8, length: usize) -> i32;
     }
 
+    // SAFETY: 动态查询 OS 页大小（兼容 4K/16K/64K 页）。
+    let page = unsafe { getpagesize() } as usize;
+    assert!(page >= 4096 && page.is_power_of_two());
+
     // SAFETY: 映射 2 页，将第 2 页设为 PROT_NONE 护卫页，测试结束释放。
     let base = unsafe {
         mmap(
             core::ptr::null_mut(),
-            PAGE * 2,
+            page * 2,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS,
             -1,
@@ -488,8 +489,8 @@ fn guard_page_full_parser_zero_overread() {
         )
     };
     assert_ne!(base, usize::MAX as *mut u8);
-    // SAFETY: 第 2 页起址合法。
-    assert_eq!(unsafe { mprotect(base.add(PAGE), PAGE, PROT_NONE) }, 0);
+    // SAFETY: 第 2 页起址与页大小均页对齐。
+    assert_eq!(unsafe { mprotect(base.add(page), page, PROT_NONE) }, 0);
 
     let cases: [(&str, &str); 10] = [
         (
@@ -531,9 +532,9 @@ fn guard_page_full_parser_zero_overread() {
     for (tag, text) in cases {
         let lang = Lang::from_tag(tag).unwrap().table().unwrap();
         let bytes = text.as_bytes();
-        // SAFETY: `bytes.len() < PAGE`，将数据末尾严格对齐到 `base + PAGE` 护卫页前 1 字节。
+        // SAFETY: `bytes.len() < page`，将数据末尾严格对齐到 `base + page` 护卫页前 1 字节。
         let guarded = unsafe {
-            let ptr = base.add(PAGE - bytes.len());
+            let ptr = base.add(page - bytes.len());
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
             core::slice::from_raw_parts(ptr, bytes.len())
         };
@@ -557,9 +558,9 @@ fn guard_page_full_parser_zero_overread() {
     for len in 0..=257usize {
         for (lang, src) in [(c, long_c.as_bytes()), (py, long_py.as_bytes())] {
             let sub = &src[..len];
-            // SAFETY: `len <= 257 < PAGE`。
+            // SAFETY: `len <= 257 < page`。
             let guarded = unsafe {
-                let ptr = base.add(PAGE - len);
+                let ptr = base.add(page - len);
                 core::ptr::copy_nonoverlapping(sub.as_ptr(), ptr, len);
                 core::slice::from_raw_parts(ptr, len)
             };
@@ -570,6 +571,180 @@ fn guard_page_full_parser_zero_overread() {
 
     // SAFETY: 释放映射页。
     unsafe {
-        munmap(base, PAGE * 2);
+        munmap(base, page * 2);
     }
+}
+
+#[test]
+fn r_scanner_does_not_mutate_state_on_false_close_mismatch() {
+    use yolowsyntax::lexer::Lexer;
+    use yolowsyntax::scanner::{ScanLexer, Scanner, r::R};
+
+    let mut scanner = R::default();
+    let mut valid = [false; 16];
+    // 先压入 `(` (OPEN_PAREN = 7)
+    valid[7] = true;
+    let mut lx = Lexer::new(b"(");
+    let mut slx = ScanLexer::new(&mut lx);
+    assert!(scanner.scan(&mut slx, &valid));
+
+    let mut before = Vec::new();
+    scanner.serialize(&mut before);
+    assert!(!before.is_empty());
+
+    // 在 `}` 上仅允许 CLOSE_BRACE (10)，应返回 false 且完全不改动作用域栈
+    valid.fill(false);
+    valid[10] = true;
+    let mut lx2 = Lexer::new(b"}");
+    let mut slx2 = ScanLexer::new(&mut lx2);
+    assert!(!scanner.scan(&mut slx2, &valid));
+
+    let mut after = Vec::new();
+    scanner.serialize(&mut after);
+    assert_eq!(before, after, "R::scan mutated scopes when returning false");
+}
+
+#[test]
+fn token_count_zero_and_sentinel_table_bounds() {
+    use yolowsyntax::table::Seg;
+
+    // 1. 合法的 token_count == 0 语法表加载后解析不应越界 panic
+    let mut zero_tok = Language::default();
+    zero_tok.name = "zero_tok".into();
+    zero_tok.abi_version = 14;
+    zero_tok.symbol_count = 1;
+    zero_tok.state_count = 2;
+    zero_tok.large_state_count = 1;
+    zero_tok.production_id_count = 1;
+    zero_tok.keyword_capture_token = 0;
+    zero_tok.symbol_names = vec!["root".into()];
+    zero_tok.public_symbol_map = vec![0];
+    zero_tok.symbol_metadata = vec![3];
+    zero_tok.field_map_slices = vec![(0, 0)];
+    zero_tok.primary_state_ids = vec![0, 1];
+    zero_tok.state_start = vec![0, 0, 0];
+    zero_tok.actions = vec![Action::Header(0)];
+    zero_tok.lex_modes = vec![0, 0];
+    zero_tok.reserved_set = vec![0, 0];
+    zero_tok.lex_ext = vec![0, 0];
+    zero_tok.lex.starts = vec![0, 1];
+    zero_tok.lex.segs = vec![Seg::new(0, NO_SYM, 0, 0)];
+    let loaded = Language::from_bytes(&zero_tok.to_bytes()).expect("valid token_count==0 table");
+    let tree = parse(&loaded, b"abc", Limits::default());
+    assert_ne!(tree.root, NONE);
+
+    // 2. lex.state_count() == 65537 必须被 validate 拒绝（防止 u16 状态回绕）
+    let mut too_many_lex = zero_tok.clone();
+    too_many_lex.lex.starts = (0..=65537u32).collect();
+    too_many_lex.lex.segs = vec![Seg::new(0, NO_SYM, 0, 0); 65537];
+    too_many_lex.lex.segs[65536] = Seg::new(0, NO_SYM, 1, 0);
+    assert!(
+        Language::from_bytes(&too_many_lex.to_bytes()).is_err(),
+        "lex.state_count() > u16::MAX must be rejected"
+    );
+
+    // 3. symbol_count + alias_count > SYM_ERROR_REPEAT (0xFFFE) 必须被拒绝（防止与哨兵冲突）
+    let mut sentinel_sym = zero_tok;
+    sentinel_sym.symbol_count = 0xFFFF;
+    sentinel_sym.symbol_names = vec!["s".into(); 0xFFFF];
+    sentinel_sym.public_symbol_map = vec![0; 0xFFFF];
+    sentinel_sym.symbol_metadata = vec![0; 0xFFFF];
+    assert!(
+        Language::from_bytes(&sentinel_sym.to_bytes()).is_err(),
+        "symbol_count colliding with SYM_ERROR_REPEAT/SYM_ERROR/NO_SYM must be rejected"
+    );
+}
+
+#[test]
+fn public_arena_and_stack_oob_panic_safely() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use yolowsyntax::stack::Stack;
+    use yolowsyntax::tree::{Arena, Len, Node};
+
+    // Arena::n 越界必须安全 panic
+    assert!(
+        catch_unwind(|| {
+            let a = Arena::default();
+            let _ = a.n(999);
+        })
+        .is_err()
+    );
+
+    // 伪造带 F_COLD_BIT (1 << 5) 与越界 cold 下标的节点调用 cost() 必须安全 panic
+    let mut forged_cold = Arena::default();
+    forged_cold.nodes.push(Node {
+        padding: Len::default(),
+        size: Len::default(),
+        first_child: 0,
+        child_count_ext: 0,
+        sym: 0,
+        prod: 0,
+        packed: (1 << 5) | (999 << 6),
+    });
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let _ = forged_cold.cost(0);
+        }))
+        .is_err()
+    );
+
+    // 伪造越界 first_child / child_count 调用 children() 必须安全 panic
+    let mut forged_kids = Arena::default();
+    forged_kids.nodes.push(Node {
+        padding: Len::default(),
+        size: Len::default(),
+        first_child: 100,
+        child_count_ext: 4,
+        sym: 0,
+        prod: 0,
+        packed: 0,
+    });
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let _ = forged_kids.children(0);
+        }))
+        .is_err()
+    );
+
+    // Stack 公开访问器越界必须安全 panic
+    assert!(
+        catch_unwind(|| {
+            let st = Stack::new();
+            let _ = st.state(999);
+        })
+        .is_err()
+    );
+    assert!(
+        catch_unwind(|| {
+            let st = Stack::new();
+            let _ = st.position(999);
+        })
+        .is_err()
+    );
+    assert!(
+        catch_unwind(|| {
+            let st = Stack::new();
+            let _ = st.depth(999);
+        })
+        .is_err()
+    );
+    assert!(
+        catch_unwind(|| {
+            let a = Arena::default();
+            let mut st = Stack::new();
+            st.push(&a, 999, NONE, false, 0);
+        })
+        .is_err()
+    );
+
+    // 外部篡改 Parser 内部公开状态后调用 run() 必须安全（退回有界检查路径或安全 panic，不触发 UB）
+    let c = Lang::C.table().unwrap();
+    let mut p = Parser::new(c, b"int x = 1;", Limits::default());
+    p.st.heads[0].node = 9999;
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            p.run();
+        }))
+        .is_err()
+    );
 }

@@ -409,9 +409,11 @@ impl Language {
         if st < self.dense.states {
             let row = &self.dense.data[st * self.dense.stride..];
             let tc = (self.token_count as usize).min(self.dense.stride);
-            for &idx in &row[1..tc] {
-                if idx != 0 {
-                    f(self.actions_at(idx));
+            if tc > 1 {
+                for &idx in &row[1..tc] {
+                    if idx != 0 {
+                        f(self.actions_at(idx));
+                    }
                 }
             }
             return;
@@ -968,7 +970,7 @@ impl Language {
         let total_u32 = self
             .symbol_count
             .checked_add(self.alias_count)
-            .filter(|&t| t <= u16::MAX as u32 + 1)
+            .filter(|&t| t <= SYM_ERROR_REPEAT as u32)
             .ok_or("符号计数溢出")?;
         let total = total_u32 as usize;
         if self.lex_modes.len() != sc || self.reserved_set.len() != sc {
@@ -1081,6 +1083,9 @@ impl Language {
                 return Err("词法表偏移不符".into());
             }
             let lsc = t.state_count();
+            if lsc > u16::MAX as usize {
+                return Err("词法状态数量越界".into());
+            }
             for ls in 0..lsc {
                 let (a, b) = (t.starts[ls] as usize, t.starts[ls + 1] as usize);
                 let mut prev_lo: Option<u32> = None;

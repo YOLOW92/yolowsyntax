@@ -193,15 +193,88 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 impl Arena {
     #[inline(always)]
     pub fn n(&self, i: u32) -> &Node {
-        debug_assert!((i as usize) < self.nodes.len());
-        // SAFETY: 所有竞技场内部 `Node` 下标均由 `Arena::push` 返回且在整理时同步重映射。
-        unsafe { self.nodes.get_unchecked(i as usize) }
+        &self.nodes[i as usize]
     }
     #[inline(always)]
     pub fn n_mut(&mut self, i: u32) -> &mut Node {
+        &mut self.nodes[i as usize]
+    }
+
+    /// # Safety
+    /// 调用方必须保证 `(i as usize) < self.nodes.len()`。
+    #[inline(always)]
+    pub(crate) unsafe fn n_unchecked(&self, i: u32) -> &Node {
         debug_assert!((i as usize) < self.nodes.len());
-        // SAFETY: 同 `n`。
+        // SAFETY: 由调用方契约保证下标在 `self.nodes` 范围内。
+        unsafe { self.nodes.get_unchecked(i as usize) }
+    }
+
+    /// # Safety
+    /// 调用方必须保证 `(i as usize) < self.nodes.len()`。
+    #[inline(always)]
+    pub(crate) unsafe fn n_mut_unchecked(&mut self, i: u32) -> &mut Node {
+        debug_assert!((i as usize) < self.nodes.len());
+        // SAFETY: 由调用方契约保证下标在 `self.nodes` 范围内。
         unsafe { self.nodes.get_unchecked_mut(i as usize) }
+    }
+
+    /// # Safety
+    /// 调用方必须保证 `(id as usize) < self.nodes.len()`，且 `has_cold()` 时 `cold_idx() < self.cold.len()`。
+    #[inline(always)]
+    pub(crate) unsafe fn cost_unchecked(&self, id: u32) -> u32 {
+        // SAFETY: 由调用方契约保证。
+        let n = unsafe { self.n_unchecked(id) };
+        if !n.has_cold() {
+            0
+        } else {
+            // SAFETY: 由调用方契约保证。
+            unsafe { self.cold.get_unchecked(n.cold_idx()).error_cost }
+        }
+    }
+
+    /// # Safety
+    /// 同 [`Self::cost_unchecked`]。
+    #[inline(always)]
+    pub(crate) unsafe fn dprec_unchecked(&self, id: u32) -> i32 {
+        // SAFETY: 由调用方契约保证。
+        let n = unsafe { self.n_unchecked(id) };
+        if !n.has_cold() {
+            0
+        } else {
+            // SAFETY: 由调用方契约保证。
+            unsafe { self.cold.get_unchecked(n.cold_idx()).dprec }
+        }
+    }
+
+    /// # Safety
+    /// 同 [`Self::cost_unchecked`]。
+    #[inline(always)]
+    pub(crate) unsafe fn ext_id_unchecked(&self, id: u32) -> u32 {
+        // SAFETY: 由调用方契约保证。
+        let n = unsafe { self.n_unchecked(id) };
+        let e = n.ext_inline();
+        if e == EXT_NONE_U8 {
+            NONE
+        } else if e < EXT_COLD_U8 {
+            e as u32
+        } else {
+            // SAFETY: 由调用方契约保证。
+            unsafe { self.cold.get_unchecked(n.cold_idx()).ext }
+        }
+    }
+
+    /// # Safety
+    /// 同 [`Self::cost_unchecked`]。
+    #[inline(always)]
+    pub(crate) unsafe fn vis_desc_unchecked(&self, id: u32) -> u32 {
+        // SAFETY: 由调用方契约保证。
+        let n = unsafe { self.n_unchecked(id) };
+        if !n.has_cold() {
+            n.inline_vis()
+        } else {
+            // SAFETY: 由调用方契约保证。
+            unsafe { self.cold.get_unchecked(n.cold_idx()).visible_descendants }
+        }
     }
 
     #[inline(always)]
@@ -210,8 +283,7 @@ impl Arena {
         if !n.has_cold() {
             0
         } else {
-            // SAFETY: `F_COLD_BIT` 置位时 `cold_idx < self.cold.len()`。
-            unsafe { self.cold.get_unchecked(n.cold_idx()).error_cost }
+            self.cold[n.cold_idx()].error_cost
         }
     }
 
@@ -221,8 +293,7 @@ impl Arena {
         if !n.has_cold() {
             0
         } else {
-            // SAFETY: 同 `cost`。
-            unsafe { self.cold.get_unchecked(n.cold_idx()).dprec }
+            self.cold[n.cold_idx()].dprec
         }
     }
 
@@ -235,8 +306,7 @@ impl Arena {
         } else if e < EXT_COLD_U8 {
             e as u32
         } else {
-            // SAFETY: `ext_inline == EXT_COLD_U8` 时 `F_COLD_BIT` 必置位且 `cold_idx < self.cold.len()`。
-            unsafe { self.cold.get_unchecked(n.cold_idx()).ext }
+            self.cold[n.cold_idx()].ext
         }
     }
 
@@ -246,8 +316,7 @@ impl Arena {
         if !n.has_cold() {
             n.inline_vis()
         } else {
-            // SAFETY: 同 `cost`。
-            unsafe { self.cold.get_unchecked(n.cold_idx()).visible_descendants }
+            self.cold[n.cold_idx()].visible_descendants
         }
     }
 
@@ -268,8 +337,7 @@ impl Arena {
                 ext,
             });
             self.nodes[id as usize].packed = (n.packed & FLAGS_MASK) | F_COLD_BIT | (idx << 6);
-            // SAFETY: 刚推入元素，`idx == self.cold.len() - 1`。
-            unsafe { self.cold.get_unchecked_mut(idx as usize) }
+            &mut self.cold[idx as usize]
         }
     }
 
@@ -373,8 +441,7 @@ impl Arena {
         } else {
             let a = n.first_child as usize;
             let b = a + cc as usize;
-            // SAFETY: `new_node` 与 `compact_arena` 保证 `a..b` 在 `self.kids` 范围内。
-            unsafe { self.kids.get_unchecked(a..b) }
+            &self.kids[a..b]
         }
     }
 
@@ -495,8 +562,7 @@ impl Arena {
 
         // 快路径 1：无错误/无 dprec/无别名的一元归约（含全部内联外部扫描器状态）。
         if n_kids == 1 && prod == 0 && !is_err_parent {
-            // SAFETY: `n_kids == 1`。
-            let c = unsafe { *children.get_unchecked(0) };
+            let c = children[0];
             let ch = *self.n(c);
             if !ch.has_cold() {
                 let vis = ch.inline_vis() + ch.visible() as u32;
@@ -519,19 +585,94 @@ impl Arena {
 
         // 快路径 2：无错误/无 dprec/无别名的多元归约（单条 cmovne 传播内联 `ext_u8`）。
         if n_kids > 1 && n_kids <= CHILD_COUNT_MASK as usize && prod == 0 && !is_err_parent {
-            // SAFETY: `n_kids > 1`。
-            let c0 = unsafe { *children.get_unchecked(0) };
+            let c0 = children[0];
             let ch0 = *self.n(c0);
             let padding = ch0.padding;
             let mut size = ch0.size;
             let mut or_packed = ch0.packed;
-            let mut vis = ch0.inline_vis() + ch0.visible() as u32;
+            let mut vis = ch0.inline_vis().saturating_add(ch0.visible() as u32);
             let mut ext_hi = ch0.child_count_ext & 0xFF00_0000;
-            for &c in unsafe { children.get_unchecked(1..) } {
+            for &c in &children[1..] {
                 let ch = *self.n(c);
                 size = size.add(ch.total());
                 or_packed |= ch.packed;
-                vis = vis.wrapping_add(ch.inline_vis() + ch.visible() as u32);
+                vis = vis.saturating_add(ch.inline_vis() + ch.visible() as u32);
+                let ce = ch.child_count_ext & 0xFF00_0000;
+                if ce != EXT_NONE_HI {
+                    ext_hi = ce;
+                }
+            }
+            if (or_packed & F_COLD_BIT) == 0 && vis <= MAX_INLINE_VIS {
+                let first_child = self.kids.len() as u32;
+                self.kids.extend_from_slice(children);
+                let flags = lang.node_flags_fast(sym) as u32;
+                return self.push(Node {
+                    padding,
+                    size,
+                    first_child,
+                    child_count_ext: ext_hi | (n_kids as u32),
+                    sym,
+                    prod: 0,
+                    packed: flags | (vis << 6),
+                });
+            }
+        }
+
+        self.new_node_general(lang, sym, children, prod, is_err_parent)
+    }
+
+    /// 受信任热路径内部版本：调用方保证 `children` 中所有下标均来自本 `Arena` 且未越界。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `children` 中所有元素 `< self.nodes.len()`，且所有 `has_cold()` 节点具有有效 `cold_idx`。
+    #[inline]
+    pub(crate) unsafe fn new_node_unchecked(
+        &mut self,
+        lang: &Language,
+        sym: u16,
+        children: &[u32],
+        prod: u16,
+    ) -> u32 {
+        let n_kids = children.len();
+        let is_err_parent = sym == SYM_ERROR || sym == SYM_ERROR_REPEAT;
+
+        if n_kids == 1 && prod == 0 && !is_err_parent {
+            // SAFETY: `n_kids == 1` 且由调用方保证节点下标有效。
+            let c = unsafe { *children.get_unchecked(0) };
+            let ch = *unsafe { self.n_unchecked(c) };
+            if !ch.has_cold() {
+                let vis = ch.inline_vis() + ch.visible() as u32;
+                if vis <= MAX_INLINE_VIS {
+                    let first_child = self.kids.len() as u32;
+                    self.kids.push(c);
+                    let flags = lang.node_flags_fast(sym) as u32;
+                    return self.push(Node {
+                        padding: ch.padding,
+                        size: ch.size,
+                        first_child,
+                        child_count_ext: (ch.child_count_ext & 0xFF00_0000) | 1,
+                        sym,
+                        prod: 0,
+                        packed: flags | (vis << 6),
+                    });
+                }
+            }
+        }
+
+        if n_kids > 1 && n_kids <= CHILD_COUNT_MASK as usize && prod == 0 && !is_err_parent {
+            // SAFETY: `n_kids > 1` 且由调用方保证所有子节点下标有效。
+            let c0 = unsafe { *children.get_unchecked(0) };
+            let ch0 = *unsafe { self.n_unchecked(c0) };
+            let padding = ch0.padding;
+            let mut size = ch0.size;
+            let mut or_packed = ch0.packed;
+            let mut vis = ch0.inline_vis().saturating_add(ch0.visible() as u32);
+            let mut ext_hi = ch0.child_count_ext & 0xFF00_0000;
+            for &c in unsafe { children.get_unchecked(1..) } {
+                let ch = *unsafe { self.n_unchecked(c) };
+                size = size.add(ch.total());
+                or_packed |= ch.packed;
+                vis = vis.saturating_add(ch.inline_vis() + ch.visible() as u32);
                 let ce = ch.child_count_ext & 0xFF00_0000;
                 if ce != EXT_NONE_HI {
                     ext_hi = ce;
@@ -585,8 +726,7 @@ impl Arena {
                 size = size.add(ch.total());
             }
             let (ch_cost, ch_dprec, ch_vis, ch_ext) = if ch.has_cold() {
-                // SAFETY: `F_COLD_BIT` 置位时 `cold_idx < self.cold.len()`。
-                let cn = unsafe { *self.cold.get_unchecked(ch.cold_idx()) };
+                let cn = self.cold[ch.cold_idx()];
                 let ce = {
                     let e = ch.ext_inline();
                     if e == EXT_NONE_U8 {

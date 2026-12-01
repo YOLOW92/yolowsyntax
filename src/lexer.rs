@@ -246,7 +246,11 @@ impl<'a> Lexer<'a> {
                                 consumed += 1;
                             }
                             if consumed == peel_target && i + peel_target < len {
-                                let end_cap = if has_deadline { len.min(i + 4096) } else { len };
+                                let end_cap = if has_deadline {
+                                    len.min(i.saturating_add(4096))
+                                } else {
+                                    len
+                                };
                                 // SAFETY: `i + peel_target <= end_cap <= len`。
                                 let slice =
                                     unsafe { input.get_unchecked(i + peel_target..end_cap) };

@@ -1,4 +1,4 @@
-//! 用法：ts-convert <parser.c> <输出.pslg> [语言名]
+//! 用法：`ts-convert <parser.c> <输出.pslg> [语言名]`
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 3 {

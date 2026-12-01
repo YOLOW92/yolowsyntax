@@ -115,6 +115,18 @@ fn subtree_node_count(a: &Arena, t: u32) -> u32 {
     c
 }
 
+/// # Safety
+/// 调用方必须保证 `t` 在 `a` 内为有效节点下标且冷节点下标有效。
+#[inline(always)]
+unsafe fn subtree_node_count_unchecked(a: &Arena, t: u32) -> u32 {
+    // SAFETY: 透传调用方契约。
+    let n = unsafe { a.n_unchecked(t) };
+    let mut c = unsafe { a.vis_desc_unchecked(t) };
+    c += n.visible() as u32;
+    c += (n.sym == SYM_ERROR_REPEAT) as u32;
+    c
+}
+
 #[inline]
 fn equivalent(a: &Arena, l: u32, r: u32) -> bool {
     if l == r {
@@ -252,23 +264,44 @@ impl Stack {
     }
     #[inline(always)]
     pub fn state(&self, v: usize) -> u16 {
-        // SAFETY: 调用方保证 `v < heads.len()` 且 `heads[v].node < nodes.len()`。
+        self.nodes[self.heads[v].node as usize].state
+    }
+    #[inline(always)]
+    pub fn position(&self, v: usize) -> Len {
+        self.nodes[self.heads[v].node as usize].pos
+    }
+    #[inline(always)]
+    pub fn depth(&self, v: usize) -> u32 {
+        self.nodes[self.heads[v].node as usize].depth
+    }
+
+    /// # Safety
+    /// 调用方必须保证 `v < self.heads.len()` 且 `self.heads[v].node < self.nodes.len()`。
+    #[inline(always)]
+    pub(crate) unsafe fn state_unchecked(&self, v: usize) -> u16 {
+        // SAFETY: 由调用方契约保证。
         unsafe {
             let nid = self.heads.get_unchecked(v).node as usize;
             self.nodes.get_unchecked(nid).state
         }
     }
+
+    /// # Safety
+    /// 同 [`Self::state_unchecked`]。
     #[inline(always)]
-    pub fn position(&self, v: usize) -> Len {
-        // SAFETY: 同 `state`。
+    pub(crate) unsafe fn position_unchecked(&self, v: usize) -> Len {
+        // SAFETY: 由调用方契约保证。
         unsafe {
             let nid = self.heads.get_unchecked(v).node as usize;
             self.nodes.get_unchecked(nid).pos
         }
     }
+
+    /// # Safety
+    /// 同 [`Self::state_unchecked`]。
     #[inline(always)]
-    pub fn depth(&self, v: usize) -> u32 {
-        // SAFETY: 同 `state`。
+    pub(crate) unsafe fn depth_unchecked(&self, v: usize) -> u32 {
+        // SAFETY: 由调用方契约保证。
         unsafe {
             let nid = self.heads.get_unchecked(v).node as usize;
             self.nodes.get_unchecked(nid).depth
@@ -336,8 +369,7 @@ impl Stack {
         } else {
             self.linear_base = usize::MAX;
         }
-        // SAFETY: `prev_us < self.nodes.len()`。
-        let p = unsafe { *self.nodes.get_unchecked(prev_us) };
+        let p = self.nodes[prev_us];
         let mut n = SNode {
             state,
             link_len: 1,
@@ -398,10 +430,133 @@ impl Stack {
             if idx <= self.linear_base {
                 return false;
             }
+            let l = self.nodes[idx].first;
+            if l.tree != NONE {
+                if !a.n(l.tree).extra() {
+                    c += 1;
+                }
+            } else {
+                c += 1;
+            }
+            idx -= 1;
+        }
+        trees.clear();
+        for n in &self.nodes[(idx + 1)..len] {
+            let t = n.first.tree;
+            if t != NONE {
+                trees.push(t);
+            }
+        }
+        self.nodes.truncate(idx + 1);
+        self.heads[0].node = idx as u32;
+        true
+    }
+
+    /// 受信任热路径内部版本：由 [`Parser::run`](crate::parser::Parser::run) 的结构归纳前置条件保证全部下标合法。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `v < self.heads.len()`、`self.heads[v].node < self.nodes.len()`，且 `tree != NONE` 时
+    /// `tree` 在 `a` 中有效。
+    #[inline(always)]
+    pub(crate) unsafe fn push_unchecked(
+        &mut self,
+        a: &Arena,
+        v: usize,
+        tree: u32,
+        pending: bool,
+        state: u16,
+    ) {
+        // SAFETY: 由调用方契约保证 `v < heads.len()` 且 `prev_us < nodes.len()`。
+        let prev = unsafe { self.heads.get_unchecked(v).node };
+        let prev_us = prev as usize;
+        let new_id = self.nodes.len();
+        if self.heads.len() == 1
+            && v == 0
+            && unsafe { self.heads.get_unchecked(0).status } == Status::Active
+        {
+            if prev_us + 1 != new_id || self.linear_base > prev_us {
+                self.linear_base = new_id;
+            }
+        } else {
+            self.linear_base = usize::MAX;
+        }
+        // SAFETY: `prev_us < self.nodes.len()`。
+        let p = unsafe { *self.nodes.get_unchecked(prev_us) };
+        let mut n = SNode {
+            state,
+            link_len: 1,
+            pos: p.pos,
+            first: Link::new(prev, tree, pending),
+            extra_links: NONE,
+            error_cost: p.error_cost,
+            node_count: p.node_count,
+            dprec: p.dprec,
+            depth: p.depth + 1,
+        };
+        if tree != NONE {
+            // SAFETY: 由调用方保证 `tree` 在 `a` 中有效。
+            let t = *unsafe { a.n_unchecked(tree) };
+            n.pos = n.pos.add(t.total());
+            let ext_u8 = t.ext_inline();
+            if !t.has_cold() {
+                n.node_count += t.inline_vis() + t.visible() as u32;
+                if ext_u8 < crate::tree::EXT_COLD_U8 {
+                    // SAFETY: `v < self.heads.len()`。
+                    unsafe { self.heads.get_unchecked_mut(v).ext = ext_u8 as u32 };
+                }
+            } else {
+                // SAFETY: 由调用方保证 `tree` 及其冷节点在 `a` 中有效。
+                unsafe {
+                    n.error_cost = n.error_cost.wrapping_add(a.cost_unchecked(tree));
+                    n.node_count += subtree_node_count_unchecked(a, tree);
+                    n.dprec += a.dprec_unchecked(tree);
+                    let te = a.ext_id_unchecked(tree);
+                    if te != NONE {
+                        self.heads.get_unchecked_mut(v).ext = te;
+                    }
+                }
+            }
+        }
+        self.nodes.push(n);
+        let id = new_id as u32;
+        // SAFETY: `v < self.heads.len()`。
+        let h = unsafe { self.heads.get_unchecked_mut(v) };
+        h.node = id;
+        if tree == NONE {
+            h.node_count_at_last_error = n.node_count;
+        }
+    }
+
+    /// 受信任热路径内部版本：原地弹出线性栈段。
+    ///
+    /// # Safety
+    /// 调用方必须保证 `self.nodes` 内所有非 `NONE` `first.tree` 均为 `a` 内有效下标且 `linear_base` 不变量成立。
+    #[inline]
+    pub(crate) unsafe fn reduce_linear_pop_unchecked(
+        &mut self,
+        a: &Arena,
+        count: u32,
+        trees: &mut Vec<u32>,
+    ) -> bool {
+        let len = self.nodes.len();
+        if self.heads.len() != 1
+            || unsafe { self.heads.get_unchecked(0).status } != Status::Active
+            || self.linear_base >= len
+            || unsafe { self.heads.get_unchecked(0).node } as usize + 1 != len
+        {
+            return false;
+        }
+        let mut idx = len - 1;
+        let mut c = 0u32;
+        while c < count {
+            if idx <= self.linear_base {
+                return false;
+            }
             // SAFETY: `self.linear_base < idx < len`，线性不变量保证 `link_len == 1` 且 `first.node() == idx - 1`。
             let l = unsafe { self.nodes.get_unchecked(idx).first };
             if l.tree != NONE {
-                if !a.n(l.tree).extra() {
+                // SAFETY: 由调用方保证 `l.tree` 在 `a` 内有效。
+                if !unsafe { a.n_unchecked(l.tree) }.extra() {
                     c += 1;
                 }
             } else {
@@ -418,7 +573,8 @@ impl Stack {
             }
         }
         self.nodes.truncate(idx + 1);
-        self.heads[0].node = idx as u32;
+        // SAFETY: `self.heads.len() == 1`。
+        unsafe { self.heads.get_unchecked_mut(0).node = idx as u32 };
         true
     }
 
